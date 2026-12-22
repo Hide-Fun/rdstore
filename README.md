@@ -1,5 +1,7 @@
 # rdstore
 
+**English** | [日本語](README.ja.md)
+
 Store immutable snapshots of R objects in a local directory. Unchanged
 blocks are shared across snapshots. A named view can be read independently.
 
