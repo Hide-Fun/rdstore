@@ -52,6 +52,7 @@ static int plain_wrapper(SEXP x) {
     case INTSXP: wrapper = "wrap_integer"; break;
     case REALSXP: wrapper = "wrap_real"; break;
     case CPLXSXP: wrapper = "wrap_complex"; break;
+    case STRSXP: wrapper = "wrap_string"; break;
     case VECSXP: wrapper = "wrap_list"; break;
     default: return 0;
     }
@@ -63,8 +64,9 @@ static int plain_wrapper(SEXP x) {
            INTEGER_ELT(meta, 0) == UNKNOWN_SORTEDNESS && INTEGER_ELT(meta, 1) == 0;
 }
 
-// A cache entry stores private native-order byte blocks, v1 keys and the
-// original eight XDR header bytes. No reference to caller data survives.
+// Fixed-width entries store native-order byte blocks. Character entries
+// store immutable strings and their XDR records. Both retain v1 keys and
+// the vector header independently of the caller's mutable vector.
 static int valid_header(const unsigned char *h, const Leaf *leaf) {
     unsigned int len = 0;
     for (int i = 4; i < 8; i++) len = len * 256 + h[i];
@@ -72,7 +74,7 @@ static int valid_header(const unsigned char *h, const Leaf *leaf) {
     // Other flags are not safe to reconstruct from a one-byte marker.
     int flags = !!Rf_isObject(leaf->value) + 2 * !!ANY_ATTRIB(leaf->value);
     return !h[0] && h[1] == !!Rf_isS4(leaf->value) && h[2] == flags &&
-           h[3] == TYPEOF(leaf->value) && len == (unsigned int)(leaf->bytes / leaf->width);
+           h[3] == TYPEOF(leaf->value) && len == (unsigned int)XLENGTH(leaf->value);
 }
 
 // A sample can select a candidate after reordering. The writer still
@@ -194,28 +196,35 @@ static SEXP prepare_list(SEXP x, SEXP cache, Store *store, Reuse *r, int depth) 
 }
 
 // Private one-byte markers identify only the exact serializer callback.
-// On the first pass retain the real vector so R supplies the v1 boundaries.
+// On a fixed-width miss R supplies the boundaries in the main stream.
+// Character groups are already serialized before placing their marker.
 static SEXP prepare(SEXP x, SEXP cache, Store *store, Reuse *r, int depth) {
     if (depth > MAX_DEPTH || r->remaining < BLOCK) return x;
     if (ALTREP(x) && !plain_wrapper(x)) return x;
     if (TYPEOF(x) == VECSXP || TYPEOF(x) == EXPRSXP)
         return prepare_list(x, cache, store, r, depth);
     if (TYPEOF(x) == OBJSXP) return prepare_attributes(x, x, cache, store, r, depth);
-    int width = element_width(x);
-    // Replacing a child on a cold atomic vector entails copying its payload.
-    // Never duplicate an oversized vector just to reach its attributes.
-    if (!width || XLENGTH(x) > r->remaining / width) return x;
-    if (XLENGTH(x) < BLOCK / width)
-        return prepare_attributes(x, x, cache, store, r, depth);
-    int at = r->count++;
+    int at = r->count;
     Leaf *leaf = &r->leaves[at];
-    leaf->value = x;
-    leaf->width = width;
-    leaf->bytes = (int)XLENGTH(x) * width;
-    r->remaining -= leaf->bytes;
+    int text = TYPEOF(x) == STRSXP;
+    if (text) {
+        if (!rd_strings(leaf, x, cache, store, r)) return x;
+    } else {
+        int width = element_width(x);
+        // Never duplicate an oversized vector just to reach its attributes.
+        if (!width || XLENGTH(x) > r->remaining / width) return x;
+        if (XLENGTH(x) < BLOCK / width)
+            return prepare_attributes(x, x, cache, store, r, depth);
+        leaf->value = x;
+        leaf->width = width;
+        leaf->bytes = (int)XLENGTH(x) * width;
+        r->remaining -= leaf->bytes;
+    }
+    r->count++;
     leaf->marker = PROTECT(Rf_allocVector(RAWSXP, 1));
     RAW(leaf->marker)[0] = 0;
-    if (baseline(leaf, cache, at) && rd_available(store, VECTOR_ELT(leaf->entry, 1))) {
+    if (text || (baseline(leaf, cache, at) &&
+                 rd_available(store, VECTOR_ELT(leaf->entry, 1)))) {
         SHALLOW_DUPLICATE_ATTRIB(leaf->marker, x);
         prepare_attributes(x, leaf->marker, cache, store, r, depth);
         UNPROTECT(1);
@@ -255,18 +264,21 @@ SEXP rd_cache(Reuse *r, SEXP ids) {
     int stored = 0;
     for (int i = 0; i < r->count; i++) {
         Leaf *leaf = &r->leaves[i];
+        int text = TYPEOF(leaf->value) == STRSXP;
         int unit = rd_unit(leaf);
-        int n = (leaf->body + unit - 1) / unit;
-        if (unit == LARGE && leaf->entry == R_NilValue && leaf->seen != leaf->bytes)
-            continue;
-        if (!n || leaf->bytes - leaf->head - leaf->body != leaf->tail ||
-            !valid_header(leaf->header, leaf) ||
+        int n = text ? leaf->string_keys : (leaf->body + unit - 1) / unit;
+        if (!text) {
+            if (unit == LARGE && leaf->entry == R_NilValue && leaf->seen != leaf->bytes)
+                continue;
+            if (!n || leaf->bytes - leaf->head - leaf->body != leaf->tail) continue;
+        }
+        if (n < 0 || !valid_header(leaf->header, leaf) ||
             leaf->start + n > XLENGTH(ids)) continue;
         SEXP entry = PROTECT(Rf_allocVector(VECSXP, 4));
         SEXP keys = PROTECT(Rf_allocVector(STRSXP, n));
         for (int k = 0; k < n; k++)
             SET_STRING_ELT(keys, k, STRING_ELT(ids, leaf->start + k));
-        SET_VECTOR_ELT(entry, 0, Rf_lengthgets(leaf->parts, n));
+        SET_VECTOR_ELT(entry, 0, text ? leaf->parts : Rf_lengthgets(leaf->parts, n));
         SET_VECTOR_ELT(entry, 1, keys);
         SET_VECTOR_ELT(entry, 2, Rf_allocVector(RAWSXP, 8));
         memcpy(RAW(VECTOR_ELT(entry, 2)), leaf->header, 8);

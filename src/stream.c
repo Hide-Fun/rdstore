@@ -227,6 +227,104 @@ static void emit_large(Writer *s, Leaf *leaf) {
     }
 }
 
+// The leading partial block can include unrelated metadata. After a
+// change, first advances past every block that includes changed bytes.
+typedef struct {
+    SEXP ids;
+    R_xlen_t start, first;
+} StringKeys;
+
+static void string_block(Writer *s, const StringKeys *keys,
+                         const unsigned char *data, int n) {
+    R_xlen_t at = s->emitted - keys->start;
+    if (keys->ids != R_NilValue && s->emitted >= keys->first &&
+        at >= 0 && at < XLENGTH(keys->ids))
+        s->emit(s->data, NULL, n, STRING_ELT(keys->ids, at));
+    else
+        s->emit(s->data, data, n, R_NilValue);
+    s->emitted++;
+    R_CheckUserInterrupt();
+}
+
+// Short writes share the existing metadata buffer, including any partial
+// block from the preceding group. Only whole interior blocks bypass it.
+static void string_bytes(Writer *s, const StringKeys *keys,
+                         const unsigned char *p, int n) {
+    while (n) {
+        if (!s->pos && n >= LARGE) {
+            string_block(s, keys, p, LARGE);
+            p += LARGE;
+            n -= LARGE;
+        } else {
+            int k = n < LARGE - s->pos ? n : LARGE - s->pos;
+            memcpy(s->buffer[0] + s->pos, p, k);
+            s->pos += k;
+            p += k;
+            n -= k;
+            if (s->pos == LARGE) {
+                string_block(s, keys, s->buffer[0], LARGE);
+                s->pos = 0;
+            }
+        }
+    }
+}
+
+// Each long CHARSXP is a separate large run: even the next string must
+// begin with short header writes. Use its immutable bytes directly.
+static void long_string(Writer *s, const StringKeys *keys, SEXP string) {
+    if (s->pos) {
+        string_block(s, keys, s->buffer[0], s->pos);
+        s->pos = 0;
+    }
+    const unsigned char *p = (const unsigned char *)CHAR(string);
+    int n = LENGTH(string);
+    while (n) {
+        int k = n < BLOCK ? n : BLOCK;
+        string_block(s, keys, p, k);
+        p += k;
+        n -= k;
+    }
+}
+
+static void emit_strings(Writer *s, Leaf *leaf) {
+    if (s->pos >= LARGE) flush_prefix(s);
+    leaf->head = s->pos;
+    leaf->start = s->emitted + (s->pos != 0);
+    StringKeys keys = {.start = leaf->start, .first = leaf->start};
+    SEXP entry = leaf->entry;
+    SEXP old = R_NilValue;
+    if (entry != R_NilValue && INTEGER_ELT(VECTOR_ELT(entry, 3), 0) == leaf->head)
+        old = VECTOR_ELT(entry, 0);
+    for (int i = 0; i < LENGTH(leaf->parts); i++) {
+        SEXP group = VECTOR_ELT(leaf->parts, i);
+        SEXP bytes = VECTOR_ELT(group, 1);
+        SEXP spans = VECTOR_ELT(group, 2);
+        keys.ids = R_NilValue;
+        if (old != R_NilValue && i < LENGTH(old)) {
+            SEXP prev = VECTOR_ELT(old, i);
+            if (prev == group) keys.ids = VECTOR_ELT(entry, 1);
+            else if (LENGTH(VECTOR_ELT(prev, 1)) != LENGTH(bytes) ||
+                     VECTOR_ELT(prev, 2) != R_NilValue || spans != R_NilValue)
+                old = R_NilValue;
+        }
+        int offset = 0;
+        if (spans != R_NilValue) {
+            SEXP strings = VECTOR_ELT(group, 0);
+            for (int j = 0; j < LENGTH(spans); j += 2) {
+                int start = INTEGER_ELT(spans, j);
+                SEXP string = STRING_ELT(strings, INTEGER_ELT(spans, j + 1));
+                string_bytes(s, &keys, RAW(bytes) + offset, start - offset);
+                long_string(s, &keys, string);
+                offset = start;
+            }
+        }
+        string_bytes(s, &keys, RAW(bytes) + offset, LENGTH(bytes) - offset);
+        // Even an equal-length edit dirties a block that straddles groups.
+        if (keys.ids == R_NilValue) keys.first = s->emitted + (s->pos != 0);
+    }
+    leaf->string_keys = (int)(s->emitted - leaf->start);
+}
+
 static void put_bytes(R_outpstream_t out, void *src, int n) {
     Writer *s = out->data;
     const unsigned char *p = src;
@@ -238,7 +336,14 @@ static void put_bytes(R_outpstream_t out, void *src, int n) {
                                              0, 0, 0, RAWSXP, 0, 0, 0, 1};
         if (s->large || s->pos < 8) Rf_error("Unexpected serialization marker");
         unsigned char *end = s->buffer[0] + s->pos;
-        if (leaf->entry == R_NilValue) {
+        if (TYPEOF(leaf->value) == STRSXP) {
+            if (memcmp(end - 5, pair + 11, 5)) Rf_error("Unexpected character marker");
+            end[-5] = STRSXP;
+            int len = LENGTH(leaf->value);
+            small_bytes(end - 4, (const unsigned char *)&len, 4, 4);
+            memcpy(leaf->header, end - 8, 8);
+            emit_strings(s, leaf);
+        } else if (leaf->entry == R_NilValue) {
             // Remove the wrapper before the real vector header arrives.
             if (s->pos < 16 || memcmp(end - 16, pair, 16))
                 Rf_error("Unexpected list header. Disable rdstore.reuse");

@@ -17,6 +17,7 @@ typedef struct {
     SEXP value, marker, entry, parts;
     R_xlen_t start;
     int width, bytes, head, body, tail;
+    int string_keys; // Character groups and v1 blocks have different boundaries.
     int seen; // Small-write payload position, starting at -8 for its XDR header.
     unsigned char header[8];
 } Leaf;
@@ -39,6 +40,8 @@ enum { DEFAULT_MIB = 64, MAX_MIB = 256, MAX_DEPTH = 32 };
 typedef struct {
     Leaf *leaves, *capture;
     int count, next, remaining;
+    SEXP staged;
+    int string_prefix;
 } Reuse;
 
 void rd_serialize(SEXP x, void *data, Emit emit, Reuse *reuse);
@@ -47,6 +50,7 @@ SEXP rd_unserialize(void *data, Fetch fetch);
 #ifdef RDSTORE_NATIVE
 typedef struct Store Store;
 int rd_available(Store *s, SEXP keys);
+int rd_strings(Leaf *leaf, SEXP x, SEXP cache, Store *store, Reuse *r);
 SEXP rd_prepare(SEXP x, SEXP cache, Store *store, Reuse *r);
 SEXP rd_cache(Reuse *r, SEXP ids);
 SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache);

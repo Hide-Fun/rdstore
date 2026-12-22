@@ -296,7 +296,8 @@ test_types <- function(path, idx) {
     factor(rep(1:2, 2^17)),
     rep(c(TRUE, FALSE, NA), length.out = 2^18),
     c(z, 1 + 2i),
-    raw(2^20 + 3L)
+    raw(2^20 + 3L),
+    rep(c(NA_character_, "", "category"), 2^15)
   )
   original <- serialize(x, NULL, version = 3)
   rd_save(x, path, "cold")

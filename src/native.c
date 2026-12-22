@@ -362,15 +362,16 @@ static SEXP run(void *data) {
     }
     PROTECT_WITH_INDEX(s->ids = Rf_allocVector(STRSXP, 64), &s->index);
     Reuse r = {0};
-    SEXP proxy = PROTECT(rd_prepare(s->x, s->cache, s, &r));
     // Root staged blocks until all workers have supplied their v1 keys.
-    SEXP staged = PROTECT(r.count ? Rf_allocVector(VECSXP, r.count) : R_NilValue);
+    r.staged = PROTECT(s->cache == R_NilValue ? R_NilValue : Rf_allocVector(VECSXP, MAX_MIB));
+    SEXP proxy = PROTECT(rd_prepare(s->x, s->cache, s, &r));
     for (int i = 0; i < r.count; i++) {
         Leaf *leaf = &r.leaves[i];
+        if (TYPEOF(leaf->value) == STRSXP) continue;
         int unit = rd_unit(leaf);
         int n = (leaf->bytes + unit - 1) / unit;
         leaf->parts = Rf_allocVector(VECSXP, n);
-        SET_VECTOR_ELT(staged, i, leaf->parts);
+        SET_VECTOR_ELT(r.staged, i, leaf->parts);
     }
     rd_serialize(proxy, s, emit, r.count ? &r : NULL);
     dispatch_write(s, s->i > 1);

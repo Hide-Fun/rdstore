@@ -70,14 +70,16 @@ attributes can change independently of those values.
 | Double | 131,072 | Measurements, dates, matrix values |
 | Complex | 65,536 | Fourier coefficients |
 | Raw | 1,048,576 | Binary data |
+| Character | Depends on byte lengths | Sample identifiers, text columns |
 
 The cache follows list and expression elements, S4 slots and nonstructural
 attributes up to 32 levels deep. This includes data-frame columns, nested
 assays and user-defined classes. A vector's values come before its attributes.
 Class, names, dimensions, dimension names, row names, time-series parameters
 and comments are always serialized by R. The cache does not enter environments,
-functions or pairlists. Character vectors and ALTREP objects use ordinary
-serialization, except for base wrappers that R writes as ordinary vectors.
+functions or pairlists. ALTREP objects use ordinary serialization, except
+for base wrappers that R writes as ordinary vectors. Deferred character
+conversions are left to R.
 
 Each occurrence counts in traversal order toward a **64 MiB** payload budget.
 Use `options(rdstore.reuse_mib = 256L)` to raise it (integer range 1–256).
@@ -91,8 +93,8 @@ complete interior blocks can reuse keys. A change in the length of preceding
 metadata can shift all their boundaries and require re-encoding. Double and
 complex values use separately aligned runs of blocks up to 1 MiB.
 
-The first save creates private copies of the data blocks. Later saves
-compare the current bytes with those copies, even if a column was changed
+For fixed-width values, the first save creates private copies of the blocks.
+Later saves compare the current bytes with those copies, even if a column was changed
 in place or arrays were reordered. A small sample helps choose a candidate.
 Every reused block must match in full, including signed zeros and NaN
 payloads. Short tails that share a block with metadata are re-encoded.
@@ -107,6 +109,22 @@ old and new copies. The first save can be slower, and even a one-element
 change requires scanning the array. Only a successful save replaces the
 cache. The next successful save with reuse disabled or the R backend
 clears it.
+
+### Character vectors
+
+The 1 MiB minimum counts each element's original bytes plus its 8-byte
+serialization header. Both `NA_character_` and `""` count as 8 bytes.
+The budget also counts one reference per element (8 bytes on 64-bit R).
+For example, 262,144 twelve-byte IDs need 5 MiB of records and 2 MiB of
+references. R object overhead is extra. The cache can keep the immutable
+strings alive after the original column is removed.
+
+The cache compares all elements in groups of 4,096 using private copies
+of the references. Replacing an element in place or changing its encoding
+invalidates its group. R serializes new groups, and unchanged groups reuse
+their records. Strings of at least 32 KiB supply their bytes directly.
+Changing a string's byte length can shift subsequent block boundaries,
+requiring new hashes and writes even for unchanged groups.
 
 ### Repeated saves of double matrices
 
@@ -251,8 +269,9 @@ can differ.
 
 Run `Rscript --vanilla tests/roundtrip.R` to check cross-backend reuse,
 snapshot and view restoration, shared and cyclic references, and rejection
-of missing, damaged or excessive data. Run `tests/reuse.R` and
-`tests/counts.R` with the same command for the cache and count matrix tests.
+of missing, damaged or excessive data. Run `tests/reuse.R`, `tests/counts.R`
+and `tests/strings.R` with the same command for cache, count matrix and
+character vector tests.
 
 ## License
 

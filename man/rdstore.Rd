@@ -32,13 +32,13 @@ are indexed in serialization order. Each read verifies blocks before use.
 With the native backend, set \code{options(rdstore.reuse = TRUE)} before
 the first save to cache array blocks in this session (default off).
 Eligibility depends on the underlying storage type. Logical, integer,
-double, complex and raw vectors and arrays need at least 1 MiB of values
+double, complex, raw and character vectors and arrays need at least 1 MiB of values
 each, excluding attributes. This includes factor codes, dates and classed
 arrays. The cache follows list and expression elements, S4 slots and
 nonstructural attributes up to 32 levels deep, in serialization order.
 Names, dimensions, dimension names, classes, row names, time-series
 parameters and comments are always serialized normally. Environments,
-functions, pairlists, character vectors and ALTREP objects use ordinary
+functions, pairlists and ALTREP objects use ordinary
 serialization, except for base wrappers serialized as ordinary vectors.
 
 Each occurrence counts toward a 64 MiB payload budget.
@@ -47,7 +47,15 @@ Set \code{options(rdstore.reuse_mib = 256L)} to raise the limit
 are serialized normally, including their attributes. Preparing nested
 attributes can require a temporary copy of the containing atomic vector.
 
-The first save copies eligible data into private blocks. Later saves
+For character vectors the minimum counts 8 bytes per element plus the
+original string bytes. The budget also counts one reference per element.
+The cache holds private copies of the references to immutable strings
+and can keep them alive after the input is removed. It compares groups of
+4,096 elements, including encoding marks and missing values. Unchanged
+groups reuse their serialized records. Length changes can shift subsequent
+block boundaries and require new hashes and writes.
+
+For fixed-width types the first save copies data into private blocks. Later saves
 compare the current bytes with those copies before reusing a block, even
 after in-place changes. The entire array is scanned. Fragments sharing a
 block with metadata are encoded again. Logical, integer and raw blocks are

@@ -105,6 +105,10 @@ test_rds <- function() {
 
   tagged <- rawToChar(as.raw(0xff))
   Encoding(tagged) <- "bytes"
+  latin <- rawToChar(as.raw(0xe9))
+  Encoding(latin) <- "latin1"
+  labels <- rep(c(NA_character_, "", "NA", "\u83cc", "\u00e9", latin, tagged), 2^14)
+  labels[4095:4098] <- strrep("x", c(32767L, 32768L, 32769L, 2^20 + 1L))
   cases <- list(
     null = NULL,
     empty = list(
@@ -117,6 +121,13 @@ test_rds <- function() {
     complex = c(1 + 2i, NA_complex_, complex(real = NaN, imaginary = -0)),
     raw = as.raw(0:255),
     strings = c("", NA_character_, "\u83cc", tagged, strrep("x", 32769)),
+    character_array = structure(
+      labels, dim = c(2^14, 7L), class = "labels", unit = "text"
+    ),
+    character_frame = data.frame(
+      group = rep(c("treatment", "control"), 2^15),
+      id = sprintf("id%08d", seq_len(2^16))
+    ),
     array = array(
       1:8, c(2, 2, 2), dimnames = list(a = NULL, b = c("x", "y"), c = NULL)
     ),
