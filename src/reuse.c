@@ -48,7 +48,7 @@ static int plain_attributes(SEXP x) {
 static int eligible_bytes(SEXP x, int remaining) {
     int width;
     if (TYPEOF(x) == INTSXP && !ALTREP(x) && sizeof(int) == 4) width = 4;
-    else if (TYPEOF(x) == REALSXP && (!ALTREP(x) || rd_chunked(x))) width = 8;
+    else if (TYPEOF(x) == REALSXP && !ALTREP(x)) width = 8;
     else return 0;
     if (Rf_isObject(x) || Rf_isS4(x) || XLENGTH(x) < BLOCK / width ||
         XLENGTH(x) > remaining / width || !plain_attributes(x)) return 0;
@@ -100,7 +100,7 @@ static int match_layout(Leaf *leaf, SEXP entry, int sample) {
         if (i == 0 && sample) {
             const unsigned char *p = unit == LARGE ?
                 (const unsigned char *)(INTEGER_RO(leaf->value) + head / 4) :
-                (const unsigned char *)rd_at(leaf->value, 0);
+                (const unsigned char *)REAL_RO(leaf->value);
             if (LENGTH(part) < unit / 2 + 32 ||
                 memcmp(RAW(part) + unit / 2, p + unit / 2, 32)) return 0;
         }

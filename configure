@@ -24,10 +24,6 @@ if test -n "$libs"; then
 else
     echo "rdstore: using digest and R's Zstandard"
 fi
-if test "${RDSTORE_EXPERIMENTAL_ALTREP:-0}" = 1; then
-    echo "rdstore: enabling private ALTREP experiments"
-    cppflags="$cppflags -DRDSTORE_EXPERIMENTAL_ALTREP"
-fi
 cat > src/Makevars <<END
 PKG_CPPFLAGS = $cppflags
 PKG_CFLAGS = \$(C_VISIBILITY)

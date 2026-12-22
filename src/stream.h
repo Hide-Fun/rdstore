@@ -33,22 +33,6 @@ typedef struct {
     int count, next, remaining;
 } Reuse;
 
-#ifdef RDSTORE_EXPERIMENTAL_ALTREP
-SEXP rd_editor_tag(void);
-SEXP rd_is_editor(SEXP x);
-SEXP rd_guard(SEXP x, SEXP data);
-void rd_array_init(DllInfo *dll);
-int rd_chunked(SEXP x);
-SEXP rd_array(SEXP x);
-SEXP rd_plain(SEXP x);
-SEXP rd_replace(SEXP x, SEXP index, SEXP value);
-const double *rd_at(SEXP x, R_xlen_t i);
-#else
-#define rd_guard NULL
-static inline int rd_chunked(SEXP x) { (void)x; return 0; }
-static inline const double *rd_at(SEXP x, R_xlen_t i) { return REAL_RO(x) + i; }
-#endif
-
 void rd_serialize(SEXP x, void *data, Emit emit, Reuse *reuse);
 SEXP rd_unserialize(void *data, Fetch fetch);
 

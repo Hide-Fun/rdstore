@@ -44,9 +44,7 @@ rd_save <- function(x, store, id, views = list()) {
     }
     threads <- codec_threads()
     force(x)
-    if (!is.null(session_cache$plain)) x <- .Call(session_cache$plain, x)
     values <- lapply(views, function(f) f(x))
-    if (!is.null(session_cache$plain)) values <- .Call(session_cache$plain, values)
     blocks <- file.path(store, "blocks")
     for (d in c(blocks, dirname(path)))
         if (!dir.exists(d) && !dir.create(d, recursive = TRUE) && !dir.exists(d))
