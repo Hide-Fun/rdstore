@@ -1,16 +1,21 @@
 # rdstore
 
-グローバル指示に加え、このリポジトリでは以下を適用する。作業報告と相談は原則として日本語で行う。
+Apply these project guidelines alongside the global instructions.
 
-## Git と GitHub
+## Language
 
-- コミットメッセージは件名・本文ともに英語で書く。件名には変更内容を簡潔に記し、判断の理由や互換性への影響は必要に応じて本文に残す。
-- コードの共有先は GitHub の非公開リポジトリ `Hide-Fun/rdstore` とする。push は利用者が明示的に承認した範囲で行い、送信前に宛先と非公開設定を確認する。
-- 実データ、保存済みモデル、ローカルのストア、認証情報、ビルド生成物はコミットしない。テストには再現可能な合成データや R 付属データを使う。
+- Use Japanese by default for conversations and progress reports with the user.
+- Use English by default for material that may become public on GitHub. This includes commit subjects and bodies, branch names, issues, pull requests, reviews, discussions, and release notes.
+- Write repository content in English by default, including documentation, code comments, and user-facing messages.
 
-## 実装と検証
+## R development
 
-- 同じ R 環境での RDS 往復を全体復元の基準とする。部分読み込みと世代間の重複排除を優先し、属性や共有参照の保持、旧世代の復元、破損検出を守る。
-- 保存形式を変更する前に、既存のストアを読み込めるか、移行が必要かを明示する。公開 API を変更したら NAMESPACE、ヘルプ、README、テストを対応させる。
-- 実装変更時は作業中のソースを一時ライブラリにインストールし、その版で `tests/roundtrip.R` を実行する。
-- 性能を比較するときは `inst/compare.R` を起点に、初回保存、追加世代、全体復元、部分読み込みを区別する。計測条件を記し、ファイル容量と実際のディスク書込量を区別する。
+- Follow the [Tidyverse style guide](https://style.tidyverse.org/) when writing R code.
+- Consult [R Packages (2e)](https://r-pkgs.org/) for package structure, development workflows, documentation, testing, and checks. Refer to [Writing R Extensions](https://cran.r-project.org/doc/manuals/r-release/R-exts.html) for official R requirements and native interfaces.
+- Keep exports, help pages, README examples, and tests in sync with public API changes.
+- After implementation changes, install the working source into a temporary library and run `tests/roundtrip.R` against that installation.
+
+## Git and GitHub
+
+- Keep `Hide-Fun/rdstore` private. Push only within the scope explicitly approved by the user. Verify the destination and its private visibility before pushing.
+- Keep research data, saved models, local stores, credentials, and build artifacts out of Git. Use reproducible synthetic data or datasets bundled with R for tests.
