@@ -19,7 +19,7 @@ static int binary64(void) {
 }
 
 static int eligible(SEXP x) {
-    if (TYPEOF(x) != REALSXP || ALTREP(x) ||
+    if (TYPEOF(x) != REALSXP || (ALTREP(x) && !rd_chunked(x)) ||
         Rf_isObject(x) || Rf_isS4(x) || XLENGTH(x) < BLOCK / 8 ||
         XLENGTH(x) > MAX_MIB * BLOCK / 8) return 0;
     if (!ANY_ATTRIB(x)) return 1;
@@ -66,7 +66,7 @@ static int match_layout(Leaf *leaf, SEXP entry, int sample) {
             // Avoid the beginning and end, common locations for scalar edits.
             const int offset = BLOCK / 2;
             if (LENGTH(part) < offset + 32 ||
-                memcmp(RAW(part) + offset, REAL_RO(leaf->value) + offset / 8, 32)) return 0;
+                memcmp(RAW(part) + offset, rd_at(leaf->value, offset / 8), 32)) return 0;
         }
         body += LENGTH(part);
     }

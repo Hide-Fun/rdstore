@@ -78,7 +78,7 @@ static void emit_array(Writer *s, Leaf *leaf) {
         int offset = k * BLOCK;
         SEXP part = VECTOR_ELT(old, k);
         int n = LENGTH(part);
-        const unsigned char *now = (const unsigned char *)(REAL_RO(leaf->value) + offset / 8);
+        const unsigned char *now = (const unsigned char *)rd_at(leaf->value, offset / 8);
         if (!memcmp(RAW(part), now, n)) {
             SET_VECTOR_ELT(leaf->parts, k, part);
             s->emit(s->data, NULL, n, STRING_ELT(keys, k));
@@ -129,11 +129,15 @@ static void put_bytes(R_outpstream_t out, void *src, int n) {
             memcpy(end - 8, leaf->header, 8);
             flush_block(s);
             emit_array(s, leaf);
-            // Re-encode the short suffix with the following metadata.
-            if (leaf->tail) {
-                const double *tail = REAL_RO(leaf->value) + leaf->body / 8;
-                xdr_doubles(s->buffer[0], (const unsigned char *)tail, leaf->tail);
-                s->pos = leaf->tail;
+            // Rebuild the unaligned suffix directly in the metadata buffer.
+            // It may straddle two storage chunks in an experimental matrix.
+            for (int pos = leaf->body; pos < leaf->bytes;) {
+                int take = BLOCK - pos % BLOCK;
+                if (take > leaf->bytes - pos) take = leaf->bytes - pos;
+                const double *src = rd_at(leaf->value, pos / 8);
+                xdr_doubles(s->buffer[0] + s->pos, (const unsigned char *)src, take);
+                s->pos += take;
+                pos += take;
             }
         }
         return;
@@ -191,7 +195,8 @@ void rd_serialize(SEXP x, void *data, Emit emit, Reuse *reuse) {
     Writer s = {.reuse = reuse, .data = data, .emit = emit,
                 .holder = PROTECT(Rf_allocVector(VECSXP, reuse ? 3 : 2))};
     struct R_outpstream_st out;
-    R_InitOutPStream(&out, &s, R_pstream_xdr_format, 3, put_char, put_bytes, NULL, R_NilValue);
+    R_InitOutPStream(&out, &s, R_pstream_xdr_format, 3, put_char, put_bytes,
+                     rd_guard, R_NilValue);
     R_Serialize(x, &out);
     if (reuse && reuse->next != reuse->count)
         Rf_error("Missing serialization marker");
@@ -288,12 +293,22 @@ static SEXP native_available(void) {
 }
 
 static const R_CallMethodDef calls[] = {
+#ifdef RDSTORE_EXPERIMENTAL_ALTREP
+    {"rd_editor_tag", (DL_FUNC)&rd_editor_tag, 0},
+    {"rd_is_editor", (DL_FUNC)&rd_is_editor, 1},
+    {"rd_plain", (DL_FUNC)&rd_plain, 1},
+    {"rd_array", (DL_FUNC)&rd_array, 1},
+    {"rd_replace", (DL_FUNC)&rd_replace, 3},
+#endif
     {"stream_write", (DL_FUNC)&stream_write, 4},
     {"stream_read", (DL_FUNC)&stream_read, 3},
     {"native_available", (DL_FUNC)&native_available, 0},
     {NULL, NULL, 0}
 };
 void attribute_visible R_init_rdstore(DllInfo *dll) {
+#ifdef RDSTORE_EXPERIMENTAL_ALTREP
+    rd_array_init(dll);
+#endif
     R_registerRoutines(dll, NULL, calls, NULL, NULL);
     R_useDynamicSymbols(dll, FALSE);
     R_forceSymbols(dll, TRUE);
