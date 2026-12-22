@@ -17,5 +17,6 @@ Apply these project guidelines alongside the global instructions.
 
 ## Git and GitHub
 
-- Keep `Hide-Fun/rdstore` private. Push only within the scope explicitly approved by the user. Verify the destination and its private visibility before pushing.
+- Treat all tracked files and commit history as potentially public. Keep private experiments out of the publication branch and its history. Review the full history intended for publication before making a repository public.
+- Obtain explicit user approval for visibility changes, pushes, tags and releases. Before pushing, verify that the destination, branch and current visibility match the approved scope.
 - Keep research data, saved models, local stores, credentials, and build artifacts out of Git. Use reproducible synthetic data or datasets bundled with R for tests.
