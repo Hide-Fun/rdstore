@@ -1,6 +1,7 @@
 #ifdef RDSTORE_NATIVE
 #include "stream.h"
 #include <Rversion.h>
+#include <stddef.h>
 #include <string.h>
 
 // Only use the byte-order conversion on ordinary IEEE binary64 hosts.
@@ -16,43 +17,50 @@ static int binary64(void) {
     return sizeof(probe) == 8 && !memcmp(&probe, one, 8);
 }
 
-static R_xlen_t attribute_count(SEXP x) {
-#if R_VERSION >= R_Version(4, 6, 0)
-    return R_getAttribCount(x);
-#else
-    return Rf_xlength(ATTRIB(x));
-#endif
-}
-
-// Dimensions and labels are serialized afresh. The cache never retains them.
-static int plain_attributes(SEXP x) {
-    if (!ANY_ATTRIB(x)) return 1;
-    SEXP dim = Rf_getAttrib(x, R_DimSymbol);
-    if (TYPEOF(dim) != INTSXP || ALTREP(dim) || ANY_ATTRIB(dim)) return 0;
-    R_xlen_t count = attribute_count(x);
-    if (count == 1) return 1;
-    if (count != 2) return 0;
-    SEXP names = Rf_getAttrib(x, R_DimNamesSymbol);
-    if (TYPEOF(names) != VECSXP || ALTREP(names) || Rf_isObject(names) ||
-        XLENGTH(names) != XLENGTH(dim)) return 0;
-    if (ANY_ATTRIB(names) && (attribute_count(names) != 1 ||
-        TYPEOF(Rf_getAttrib(names, R_NamesSymbol)) != STRSXP)) return 0;
-    for (R_xlen_t i = 0; i < XLENGTH(names); i++) {
-        SEXP labels = VECTOR_ELT(names, i);
-        if (labels != R_NilValue && (TYPEOF(labels) != STRSXP || ANY_ATTRIB(labels)))
-            return 0;
+// Eligibility depends on the in-memory representation.
+// Check the complex layout before treating its components as binary64.
+static int element_width(SEXP x) {
+    switch (TYPEOF(x)) {
+    case RAWSXP: return 1;
+    case LGLSXP:
+    case INTSXP: return sizeof(int) == 4 ? 4 : 0;
+    case REALSXP: return 8;
+    case CPLXSXP:
+        return sizeof(Rcomplex) == 16 && offsetof(Rcomplex, r) == 0 &&
+               offsetof(Rcomplex, i) == 8 ? 16 : 0;
+    default: return 0;
     }
-    return 1;
 }
 
-static int eligible_bytes(SEXP x, int remaining) {
-    int width;
-    if (TYPEOF(x) == INTSXP && !ALTREP(x) && sizeof(int) == 4) width = 4;
-    else if (TYPEOF(x) == REALSXP && !ALTREP(x)) width = 8;
-    else return 0;
-    if (Rf_isObject(x) || Rf_isS4(x) || XLENGTH(x) < BLOCK / width ||
-        XLENGTH(x) > remaining / width || !plain_attributes(x)) return 0;
-    return (int)XLENGTH(x) * width;
+// structure() and names<- may wrap an ordinary vector to share its data.
+// Match base R's wrapper_Serialized_state in altclasses.c. A wrapped ALTREP
+// or useful sortedness/NA metadata requires R's own ALTREP representation.
+static int plain_wrapper(SEXP x) {
+#if R_VERSION >= R_Version(4, 6, 0)
+    SEXP name = R_altrep_class_name(x);
+    SEXP package = R_altrep_class_package(x);
+#else
+    SEXP info = ATTRIB(ALTREP_CLASS(x));
+    SEXP name = CAR(info);
+    SEXP package = CADR(info);
+#endif
+    if (package != Rf_install("base")) return 0;
+    const char *wrapper;
+    switch (TYPEOF(x)) {
+    case RAWSXP: wrapper = "wrap_raw"; break;
+    case LGLSXP: wrapper = "wrap_logical"; break;
+    case INTSXP: wrapper = "wrap_integer"; break;
+    case REALSXP: wrapper = "wrap_real"; break;
+    case CPLXSXP: wrapper = "wrap_complex"; break;
+    case VECSXP: wrapper = "wrap_list"; break;
+    default: return 0;
+    }
+    if (name != Rf_install(wrapper)) return 0;
+    SEXP data = R_altrep_data1(x);
+    SEXP meta = R_altrep_data2(x);
+    return TYPEOF(data) == TYPEOF(x) && !ALTREP(data) &&
+           TYPEOF(meta) == INTSXP && !ALTREP(meta) && XLENGTH(meta) == 2 &&
+           INTEGER_ELT(meta, 0) == UNKNOWN_SORTEDNESS && INTEGER_ELT(meta, 1) == 0;
 }
 
 // A cache entry stores private native-order byte blocks, v1 keys and the
@@ -60,9 +68,11 @@ static int eligible_bytes(SEXP x, int remaining) {
 static int valid_header(const unsigned char *h, const Leaf *leaf) {
     unsigned int len = 0;
     for (int i = 4; i < 8; i++) len = len * 256 + h[i];
-    int width = TYPEOF(leaf->value) == INTSXP ? 4 : 8;
-    return !h[0] && !h[1] && (h[2] == 0 || h[2] == 2) &&
-           h[3] == TYPEOF(leaf->value) && len == (unsigned int)(leaf->bytes / width);
+    // Match the S4, object and attribute bits as well as the payload.
+    // Other flags are not safe to reconstruct from a one-byte marker.
+    int flags = !!Rf_isObject(leaf->value) + 2 * !!ANY_ATTRIB(leaf->value);
+    return !h[0] && h[1] == !!Rf_isS4(leaf->value) && h[2] == flags &&
+           h[3] == TYPEOF(leaf->value) && len == (unsigned int)(leaf->bytes / leaf->width);
 }
 
 // A sample can select a candidate after reordering. The writer still
@@ -80,8 +90,7 @@ static int match_layout(Leaf *leaf, SEXP entry, int sample) {
         XLENGTH(parts) != XLENGTH(keys) || !XLENGTH(keys) ||
         XLENGTH(keys) > MAX_MIB * BLOCK / unit) return 0;
     const unsigned char *h = RAW(header);
-    if (!valid_header(h, leaf) || (h[2] == 2) != !!ANY_ATTRIB(leaf->value))
-        return 0;
+    if (!valid_header(h, leaf)) return 0;
     int head = INTEGER_ELT(offset, 0);
     if (head < 0 || head >= LARGE || (unit == BLOCK && head)) return 0;
     int body = 0;
@@ -89,18 +98,16 @@ static int match_layout(Leaf *leaf, SEXP entry, int sample) {
         SEXP part = VECTOR_ELT(parts, i);
         if (TYPEOF(part) != RAWSXP) return 0;
         if (unit == LARGE) {
-            // An unaligned block covers fragments of two boundary integers.
-            if (XLENGTH(part) != LARGE + (head % 4 ? 4 : 0)) return 0;
+            // Unaligned blocks include both boundary words in the cache.
+            if (XLENGTH(part) != LARGE + (head % leaf->width ? leaf->width : 0)) return 0;
             body += LARGE;
         } else {
-            if (!XLENGTH(part) || XLENGTH(part) > BLOCK || XLENGTH(part) % 8 ||
+            if (!XLENGTH(part) || XLENGTH(part) > BLOCK || XLENGTH(part) % leaf->width ||
                 (i + 1 < LENGTH(keys) && LENGTH(part) != BLOCK)) return 0;
             body += LENGTH(part);
         }
         if (i == 0 && sample) {
-            const unsigned char *p = unit == LARGE ?
-                (const unsigned char *)(INTEGER_RO(leaf->value) + head / 4) :
-                (const unsigned char *)REAL_RO(leaf->value);
+            const unsigned char *p = rd_data(leaf) + head - head % leaf->width;
             if (LENGTH(part) < unit / 2 + 32 ||
                 memcmp(RAW(part) + unit / 2, p + unit / 2, 32)) return 0;
         }
@@ -125,55 +132,25 @@ static int baseline(Leaf *leaf, SEXP cache, int at) {
     return match_layout(leaf, previous, 0);
 }
 
-// Only enter known value slots. In particular, do not walk arbitrary S4
-// attributes, reference objects, environments or cached factorizations.
-static int instance(SEXP x, const char *package, const char *name) {
-    if (TYPEOF(x) != OBJSXP || !Rf_isS4(x)) return 0;
-    SEXP cls = Rf_getAttrib(x, R_ClassSymbol);
-    if (TYPEOF(cls) != STRSXP || XLENGTH(cls) != 1 || ALTREP(cls) ||
-        strcmp(CHAR(STRING_ELT(cls, 0)), name)) return 0;
-    SEXP pkg = Rf_getAttrib(cls, R_PackageSymbol);
-    return TYPEOF(pkg) == STRSXP && XLENGTH(pkg) == 1 && !ALTREP(pkg) &&
-           !strcmp(CHAR(STRING_ELT(pkg, 0)), package);
-}
-
 static SEXP prepare(SEXP x, SEXP cache, Store *store, Reuse *r, int depth);
 
-// Build a shallow proxy only along the path to an eligible assay.
-static SEXP replace_slot(SEXP x, SEXP name, SEXP value) {
-    SEXP copy = PROTECT(Rf_shallow_duplicate(x));
-    Rf_setAttrib(copy, name, value);
-    UNPROTECT(1);
-    return copy;
+// R validates or transforms these attributes on assignment. Leave them
+// intact, in particular compact row names and dimension labels.
+static int structural(SEXP name) {
+    return name == R_ClassSymbol || name == R_NamesSymbol ||
+           name == R_DimSymbol || name == R_DimNamesSymbol ||
+           name == R_RowNamesSymbol || name == R_TspSymbol ||
+           name == Rf_install("comment");
 }
 
-static SEXP prepare_assays(SEXP x, SEXP cache, Store *store, Reuse *r, int depth) {
-    SEXP assays = Rf_install("assays");
-    SEXP data = Rf_install("data");
-    SEXP list_data = Rf_install("listData");
-    SEXP a = Rf_getAttrib(x, assays);
-    if (!instance(a, "SummarizedExperiment", "SimpleAssays")) return x;
-    SEXP d = Rf_getAttrib(a, data);
-    if (!instance(d, "S4Vectors", "SimpleList")) return x;
-    SEXP items = Rf_getAttrib(d, list_data);
-    if (TYPEOF(items) != VECSXP || Rf_isObject(items)) return x;
-    SEXP values = PROTECT(prepare(items, cache, store, r, depth + 3));
-    if (items == values) {
-        UNPROTECT(1);
-        return x;
-    }
-    SEXP list = PROTECT(replace_slot(d, list_data, values));
-    SEXP container = PROTECT(replace_slot(a, data, list));
-    SEXP result = replace_slot(x, assays, container);
-    UNPROTECT(3);
-    return result;
-}
-
-static SEXP prepare_sparse(SEXP x, SEXP cache, Store *store, Reuse *r, int depth) {
-    // Markers must follow serialization order, including for reordered slots.
+// R serializes vector attributes after the payload. Visit slots and other
+// user attributes in that order, replacing them only on a private proxy.
+// A warm atomic marker already carries a shallow copy of the attributes.
+static SEXP prepare_attributes(SEXP x, SEXP copy, SEXP cache, Store *store,
+                               Reuse *r, int depth) {
+    if (!ANY_ATTRIB(x) || r->remaining < BLOCK || depth == MAX_DEPTH) return copy;
     PROTECT_INDEX index;
-    SEXP copy;
-    PROTECT_WITH_INDEX(copy = x, &index);
+    PROTECT_WITH_INDEX(copy, &index);
 #if R_VERSION >= R_Version(4, 6, 0)
     SEXP names = PROTECT(R_getAttribNames(x));
     for (R_xlen_t i = 0; i < XLENGTH(names); i++) {
@@ -184,10 +161,8 @@ static SEXP prepare_sparse(SEXP x, SEXP cache, Store *store, Reuse *r, int depth
         SEXP name = TAG(it);
 #endif
         if (r->remaining < BLOCK) break;
-        if (name != Rf_install("i") && name != Rf_install("j") &&
-            name != Rf_install("p") && name != Rf_install("x")) continue;
+        if (structural(name)) continue;
         SEXP item = Rf_getAttrib(x, name);
-        if (TYPEOF(item) != (name == Rf_install("x") ? REALSXP : INTSXP)) continue;
         SEXP child = PROTECT(prepare(item, cache, store, r, depth + 1));
         if (child != item) {
             if (copy == x) REPROTECT(copy = Rf_shallow_duplicate(x), index);
@@ -199,46 +174,50 @@ static SEXP prepare_sparse(SEXP x, SEXP cache, Store *store, Reuse *r, int depth
     return copy;
 }
 
+static SEXP prepare_list(SEXP x, SEXP cache, Store *store, Reuse *r, int depth) {
+    if (depth == MAX_DEPTH) return x;
+    PROTECT_INDEX index;
+    SEXP copy;
+    PROTECT_WITH_INDEX(copy = x, &index);
+    for (R_xlen_t i = 0; i < XLENGTH(x) && r->remaining >= BLOCK; i++) {
+        SEXP item = VECTOR_ELT(x, i);
+        SEXP child = PROTECT(prepare(item, cache, store, r, depth + 1));
+        if (child != item) {
+            if (copy == x) REPROTECT(copy = Rf_shallow_duplicate(x), index);
+            SET_VECTOR_ELT(copy, i, child);
+        }
+        UNPROTECT(1);
+    }
+    SEXP result = prepare_attributes(x, copy, cache, store, r, depth);
+    UNPROTECT(1);
+    return result;
+}
+
 // Private one-byte markers identify only the exact serializer callback.
 // On the first pass retain the real vector so R supplies the v1 boundaries.
 static SEXP prepare(SEXP x, SEXP cache, Store *store, Reuse *r, int depth) {
     if (depth > MAX_DEPTH || r->remaining < BLOCK) return x;
-    if (TYPEOF(x) == OBJSXP) {
-        if (instance(x, "Matrix", "dgCMatrix") || instance(x, "Matrix", "dgRMatrix") ||
-            instance(x, "Matrix", "dgTMatrix"))
-            return prepare_sparse(x, cache, store, r, depth);
-        if (instance(x, "SummarizedExperiment", "SummarizedExperiment") ||
-            instance(x, "SummarizedExperiment", "RangedSummarizedExperiment"))
-            return prepare_assays(x, cache, store, r, depth);
-        return x;
-    }
-    if (TYPEOF(x) == VECSXP && !ALTREP(x) && !Rf_isS4(x)) {
-        PROTECT_INDEX index;
-        SEXP copy;
-        PROTECT_WITH_INDEX(copy = x, &index);
-        for (R_xlen_t i = 0; i < XLENGTH(x) && r->remaining >= BLOCK; i++) {
-            SEXP item = VECTOR_ELT(x, i);
-            SEXP child = PROTECT(prepare(item, cache, store, r, depth + 1));
-            if (child != item) {
-                if (copy == x) REPROTECT(copy = Rf_shallow_duplicate(x), index);
-                SET_VECTOR_ELT(copy, i, child);
-            }
-            UNPROTECT(1);
-        }
-        UNPROTECT(1);
-        return copy;
-    }
-    int bytes = eligible_bytes(x, r->remaining);
-    if (!bytes) return x;
+    if (ALTREP(x) && !plain_wrapper(x)) return x;
+    if (TYPEOF(x) == VECSXP || TYPEOF(x) == EXPRSXP)
+        return prepare_list(x, cache, store, r, depth);
+    if (TYPEOF(x) == OBJSXP) return prepare_attributes(x, x, cache, store, r, depth);
+    int width = element_width(x);
+    // Replacing a child on a cold atomic vector entails copying its payload.
+    // Never duplicate an oversized vector just to reach its attributes.
+    if (!width || XLENGTH(x) > r->remaining / width) return x;
+    if (XLENGTH(x) < BLOCK / width)
+        return prepare_attributes(x, x, cache, store, r, depth);
     int at = r->count++;
     Leaf *leaf = &r->leaves[at];
     leaf->value = x;
-    leaf->bytes = bytes;
+    leaf->width = width;
+    leaf->bytes = (int)XLENGTH(x) * width;
     r->remaining -= leaf->bytes;
     leaf->marker = PROTECT(Rf_allocVector(RAWSXP, 1));
     RAW(leaf->marker)[0] = 0;
     if (baseline(leaf, cache, at) && rd_available(store, VECTOR_ELT(leaf->entry, 1))) {
         SHALLOW_DUPLICATE_ATTRIB(leaf->marker, x);
+        prepare_attributes(x, leaf->marker, cache, store, r, depth);
         UNPROTECT(1);
         return leaf->marker;
     }
@@ -246,7 +225,7 @@ static SEXP prepare(SEXP x, SEXP cache, Store *store, Reuse *r, int depth) {
     leaf->head = leaf->body = leaf->tail = 0;
     SEXP pair = PROTECT(Rf_allocVector(VECSXP, 2));
     SET_VECTOR_ELT(pair, 0, leaf->marker);
-    SET_VECTOR_ELT(pair, 1, x);
+    SET_VECTOR_ELT(pair, 1, prepare_attributes(x, x, cache, store, r, depth));
     UNPROTECT(2);
     return pair;
 }

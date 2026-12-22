@@ -60,25 +60,36 @@ rd_save(fit, store, "updated", views)
 options(rdstore.reuse = FALSE)
 ```
 
-The cache covers ordinary, unclassed integer and double vectors and arrays
-of at least 1 MiB with no attributes except plain dimensions and dimension
-names. It follows list elements and selected S4 slots up to 32 levels deep.
-The payload budget is **64 MiB** by default. Use
-`options(rdstore.reuse_mib = 256L)` to raise it (integer range 1–256).
-Each occurrence counts in traversal order. Arrays that do not fit take
-the normal path. Views are always recomputed and saved independently.
+Eligibility depends on R's storage type. Each vector needs at least
+**1 MiB of values**, excluding attributes. Names, classes and other
+attributes can change independently of those values.
 
-| Object | Eligible data |
-| --- | --- |
-| Integer or double matrix | Values, including matrices with row and column labels |
-| Matrix `dgCMatrix`, `dgRMatrix`, `dgTMatrix` | Ordinary index, pointer and value vectors (`i`, `j`, `p`, `x` where present) |
-| `SummarizedExperiment`, `RangedSummarizedExperiment` | Eligible assays stored in `SimpleAssays` backed by an S4Vectors `SimpleList` |
+| Storage type | Minimum elements | Examples |
+| --- | ---: | --- |
+| Logical or integer | 262,144 | Masks, factor codes, sparse matrix indices |
+| Double | 131,072 | Measurements, dates, matrix values |
+| Complex | 65,536 | Fourier coefficients |
+| Raw | 1,048,576 | Binary data |
 
-The minimum size applies to each vector separately. Other S4 classes,
-reference objects, metadata and labels follow normal R serialization.
-Integer payloads share the 32 KiB stream with metadata. Only complete
-interior blocks can reuse keys. A change in the length of preceding
-metadata can shift all their boundaries and require re-encoding.
+The cache follows list and expression elements, S4 slots and nonstructural
+attributes up to 32 levels deep. This includes data-frame columns, nested
+assays and user-defined classes. A vector's values come before its attributes.
+Class, names, dimensions, dimension names, row names, time-series parameters
+and comments are always serialized by R. The cache does not enter environments,
+functions or pairlists. Character vectors and ALTREP objects use ordinary
+serialization, except for base wrappers that R writes as ordinary vectors.
+
+Each occurrence counts in traversal order toward a **64 MiB** payload budget.
+Use `options(rdstore.reuse_mib = 256L)` to raise it (integer range 1–256).
+A vector too large for the remaining budget is serialized along with its
+attributes as usual. Replacing a nested attribute on a cache miss can require
+a temporary copy of the containing atomic vector. Views are always recomputed
+and saved independently.
+
+Logical, integer and raw values share 32 KiB blocks with metadata. Only
+complete interior blocks can reuse keys. A change in the length of preceding
+metadata can shift all their boundaries and require re-encoding. Double and
+complex values use separately aligned runs of blocks up to 1 MiB.
 
 The first save creates private copies of the data blocks. Later saves
 compare the current bytes with those copies, even if a column was changed
@@ -134,7 +145,9 @@ one dense count, one stored sparse value or one sample's batch label.
 Editing and data generation are outside the timed intervals.
 
 Median elapsed milliseconds on Apple Silicon, R 4.6.0, Zstandard 1.5.7
-and four workers. Each cell compares `0ebc227` with this implementation.
+and four workers. Each cell compares `0ebc227` with the implementation
+that introduced integer and sparse assay reuse, before the expansion to
+five storage types.
 Both versions used `rdstore.reuse = TRUE` in separate R processes over
 seven pairs with alternating order. Each trial started with an empty
 store and an empty cache. OS cache state was uncontrolled.

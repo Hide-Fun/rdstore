@@ -148,6 +148,18 @@ test_rds <- function() {
       raw(32725), rep(c(0L, NA_integer_), 2^17),
       rep(c(NA_real_, -0, NaN, Inf), 2^15 + 1L), raw(1048577)
     ),
+    wrapped = list(
+      setNames(rep(1, 2^17), rep("x", 2^17)),
+      structure(seq_len(2^18), unit = "m"),
+      sort(rep(c(2, 1), 2^16))
+    ),
+    slots = methods::new("classPrototypeDef", object = structure(
+      list(
+        factor(rep(1:2, 2^17)),
+        as.expression(list(rep(c(TRUE, NA), 2^17)))
+      ),
+      extra = rep(c(1i, 2 + 0i, NA_complex_), length.out = 2^16 + 1L)
+    )),
     missing = quote(expr = )
   )
   for (id in names(cases)) {

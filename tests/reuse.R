@@ -252,22 +252,161 @@ test_eligibility <- function(path, idx) {
   a <- rep(3, 2^17)
   x <- list(
     rep(1, 2^17 - 1),
-    structure(a, unit = "m"),
-    structure(a, class = "custom"),
+    raw(2^20 - 1L),
+    structure(seq_len(2^18), unit = "m"),
     as.double(seq_len(2^17)),
     a
   )
   for (i in seq_len(32L)) x[[5]] <- list(x[[5]])
+  original <- x
   rd_save(x, path, "skip")
-  stopifnot(is.null(cache$entry), identical(rd_read(path, "skip"), x))
+  stopifnot(is.null(cache$entry))
   x[[5]] <- x[[5]][[1]]
   rd_save(x, path, "eligible")
   if (has_native) stopifnot(length(cache$entry) == 1L)
   options(rdstore.reuse = FALSE)
   rd_save(x, path, "reference")
-  stopifnot(identical(idx("eligible"), idx("reference")))
+  # On R 4.5 identical() can materialize a wrapped sequence. Check values
+  # only after testing eligibility and the original serialized layout.
+  stopifnot(
+    identical(idx("eligible"), idx("reference")),
+    identical(rd_read(path, "skip"), original)
+  )
 }
 
+# Equal disk keys alone do not establish an in-memory cache hit. Where
+# memory profiling is available, verify that private blocks are shared.
+same_block <- function(x, y) {
+  if (!capabilities("profmem")) return(invisible(NULL))
+  a <- tracemem(x)
+  b <- tracemem(y)
+  untracemem(x)
+  untracemem(y)
+  stopifnot(identical(a, b))
+}
+
+test_types <- function(path, idx) {
+  a <- rep(c(0, -0, NaN, NA_real_), 2^15)
+  z <- complex(real = a, imaginary = rev(a))
+  # Include a suffix sharing a block with attributes and an unaligned raw tail.
+  x <- list(
+    structure(a, unit = "m"),
+    structure(a, class = "custom"),
+    structure(rep(0, 2^17), class = "Date"),
+    factor(rep(1:2, 2^17)),
+    rep(c(TRUE, FALSE, NA), length.out = 2^18),
+    c(z, 1 + 2i),
+    raw(2^20 + 3L)
+  )
+  original <- serialize(x, NULL, version = 3)
+  rd_save(x, path, "cold")
+  first <- cache$entry
+  rd_save(x, path, "warm")
+  if (has_native) {
+    stopifnot(length(first) == length(x), length(cache$entry) == length(x))
+    for (i in seq_along(x)) {
+      same_block(first[[i]][[1]][[1]], cache$entry[[i]][[1]][[1]])
+    }
+  }
+  stopifnot(
+    identical(original, serialize(x, NULL, version = 3)),
+    identical(idx("cold"), idx("warm")),
+    identical(rd_read(path, "warm"), x, num.eq = FALSE, single.NA = FALSE)
+  )
+  attr(x[[1]], "unit") <- "s"
+  class(x[[2]]) <- "replacement"
+  x[[3]][1] <- as.Date("2021-01-01")
+  levels(x[[4]]) <- c("a", "b")
+  x[[5]][8192] <- NA
+  x[[6]][c(1, 2^16, 2^16 + 1, length(x[[6]]))] <- c(
+    3 + 4i, complex(real = -0, imaginary = NaN), NA_complex_, -1i
+  )
+  x[[7]][c(1, 32768, length(x[[7]]))] <- as.raw(255L)
+  rd_save(x, path, "edited")
+  rd_save(x, path, "repeat")
+  options(rdstore.threads = 0L)
+  rd_save(x, path, "reference")
+  stopifnot(
+    identical(idx("edited"), idx("reference")),
+    identical(idx("repeat"), idx("reference")),
+    identical(rd_read(path, "edited"), x, num.eq = FALSE, single.NA = FALSE),
+    identical(serialize(rd_read(path, "cold"), NULL, version = 3), original)
+  )
+}
+
+test_containers <- function(path, idx) {
+  a <- rep(3, 2^17)
+  b <- rep(1L, 2^18)
+  ref <- new.env(parent = emptyenv())
+  ref$data <- a
+  ref$self <- ref
+  x <- methods::new("classPrototypeDef", object = structure(
+    list(
+      methods::new("namedList", list(a = a)),
+      as.expression(list(b, quote(unbound))),
+      ref
+    ),
+    extra = list(raw(2^20)), shared = ref
+  ))
+  rd_save(x, path, "first")
+  if (has_native) stopifnot(length(cache$entry) == 3L)
+  rd_save(x, path, "second")
+  stopifnot(identical(idx("first"), idx("second")))
+  attr(x@object, "extra")[[1]][17] <- as.raw(42L)
+  ref$data[2] <- 99
+  rd_save(x, path, "edited")
+  options(rdstore.reuse = FALSE)
+  rd_save(x, path, "normal")
+  y <- rd_read(path, "edited")
+  stopifnot(
+    identical(idx("edited"), idx("normal")),
+    methods::validObject(y),
+    identical(y@object[[1]], x@object[[1]]),
+    identical(y@object[[2]], x@object[[2]]),
+    identical(y@object[[3]], attr(y@object, "shared")),
+    identical(y@object[[3]], y@object[[3]]$self),
+    identical(y@object[[3]]$data, ref$data),
+    rd_read(path, "first")@object[[3]]$data[2] == 3
+  )
+}
+
+# S4 slots can accompany an atomic data part, even a scalar. The slot
+# values must follow the data part in the stream on both misses and hits.
+test_atomic_slots <- function(path, idx) {
+  box <- methods::setClass(
+    "rdstoreTestBox", contains = "numeric",
+    slots = c(weights = "integer", mask = "raw")
+  )
+  on.exit(methods::removeClass("rdstoreTestBox"))
+  x <- box(rep(2, 2^17 + 1L), weights = rep(1L, 2^18), mask = raw(2^20))
+  before <- serialize(x, NULL, version = 3)
+  rd_save(x, path, "cold")
+  stopifnot(identical(serialize(x, NULL, version = 3), before))
+  first <- cache$entry
+  x@mask[37] <- as.raw(42)
+  rd_save(x, path, "warm")
+  if (has_native) {
+    stopifnot(length(first) == 3L, length(cache$entry) == 3L)
+    same_block(first[[1]][[1]][[1]], cache$entry[[1]][[1]][[1]])
+  }
+  options(rdstore.reuse = FALSE)
+  rd_save(x, path, "normal")
+  restored <- rd_read(path, "warm")
+  stopifnot(
+    identical(idx("normal"), idx("warm")),
+    identical(serialize(rd_read(path, "cold"), NULL, version = 3), before),
+    methods::validObject(restored), identical(restored, x)
+  )
+  options(rdstore.reuse = TRUE)
+  tiny <- box(1, weights = x@weights, mask = x@mask)
+  rd_save(tiny, path, "scalar")
+  if (has_native) stopifnot(length(cache$entry) == 2L)
+  stopifnot(identical(rd_read(path, "scalar"), tiny))
+}
+
+with_store(test_types)
+with_store(test_containers)
+with_store(test_atomic_slots)
 with_store(test_session)
 with_store(test_repeated)
 with_store(test_eligibility)

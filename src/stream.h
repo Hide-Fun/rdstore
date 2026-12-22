@@ -16,15 +16,23 @@ typedef const unsigned char *(*Fetch)(void *data, int *n);
 typedef struct {
     SEXP value, marker, entry, parts;
     R_xlen_t start;
-    int bytes, head, body, tail;
-    int seen; // Integer payload position, starting at -8 for its XDR header.
+    int width, bytes, head, body, tail;
+    int seen; // Small-write payload position, starting at -8 for its XDR header.
     unsigned char header[8];
 } Leaf;
 
-// Integer payloads stay in the v1 metadata stream. Only complete interior
-// 32 KiB blocks can reuse keys. Doubles use the separate 1 MiB block run.
+// R emits raw, logical and integer data in small writes sharing the v1
+// metadata stream. Doubles and complex pairs use the separate large run.
 static inline int rd_unit(const Leaf *leaf) {
-    return TYPEOF(leaf->value) == INTSXP ? LARGE : BLOCK;
+    return leaf->width <= 4 ? LARGE : BLOCK;
+}
+
+// Only ordinary fixed-width vectors reach the cache. Byte access preserves
+// NaN payloads and treats each complex value as two consecutive doubles.
+static inline const unsigned char *rd_data(const Leaf *leaf) {
+    SEXP x = leaf->value;
+    // Requesting a data pointer on a base wrapper can copy its entire payload.
+    return (const unsigned char *)DATAPTR_RO(ALTREP(x) ? R_altrep_data1(x) : x);
 }
 
 enum { DEFAULT_MIB = 64, MAX_MIB = 256, MAX_DEPTH = 32 };

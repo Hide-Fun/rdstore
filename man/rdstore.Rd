@@ -31,25 +31,27 @@ are indexed in serialization order. Each read verifies blocks before use.
 
 With the native backend, set \code{options(rdstore.reuse = TRUE)} before
 the first save to cache array blocks in this session (default off).
-Eligible objects are ordinary unclassed integer or double vectors and arrays
-of at least 1 MiB with no attributes except plain dimensions and dimension
-names. The cache follows list elements and selected S4 slots up to 32
-levels deep. Each occurrence counts toward a 64 MiB
-payload budget in traversal order. Set \code{options(rdstore.reuse_mib = 256L)}
-to raise the limit (integer range 1 to 256 MiB).
+Eligibility depends on the underlying storage type. Logical, integer,
+double, complex and raw vectors and arrays need at least 1 MiB of values
+each, excluding attributes. This includes factor codes, dates and classed
+arrays. The cache follows list and expression elements, S4 slots and
+nonstructural attributes up to 32 levels deep, in serialization order.
+Names, dimensions, dimension names, classes, row names, time-series
+parameters and comments are always serialized normally. Environments,
+functions, pairlists, character vectors and ALTREP objects use ordinary
+serialization, except for base wrappers serialized as ordinary vectors.
 
-For \pkg{Matrix} objects of class \code{dgCMatrix}, \code{dgRMatrix} or
-\code{dgTMatrix}, each index, pointer and value vector is considered
-separately. For \code{SummarizedExperiment} and \code{RangedSummarizedExperiment}
-objects, reuse applies to eligible assays stored in \code{SimpleAssays}
-backed by a \pkg{S4Vectors} \code{SimpleList}. Other S4 objects, labels
-and metadata use ordinary serialization.
+Each occurrence counts toward a 64 MiB payload budget.
+Set \code{options(rdstore.reuse_mib = 256L)} to raise the limit
+(integer range 1 to 256 MiB). Vectors exceeding the remaining budget
+are serialized normally, including their attributes. Preparing nested
+attributes can require a temporary copy of the containing atomic vector.
 
 The first save copies eligible data into private blocks. Later saves
 compare the current bytes with those copies before reusing a block, even
 after in-place changes. The entire array is scanned. Fragments sharing a
-block with metadata are encoded again. Integer blocks are re-encoded when
-their starting offset changes. Views are always recomputed.
+block with metadata are encoded again. Logical, integer and raw blocks are
+re-encoded when their starting offset changes. Views are always recomputed.
 A full replacement can require space for both old and new copies.
 Only a successful save replaces the cache. A successful save with reuse
 disabled or the R backend clears it. Reuse does not change the store format

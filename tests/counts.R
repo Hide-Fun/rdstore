@@ -67,7 +67,21 @@ test_counts <- function() {
   rownames(changed)[1] <- "longer gene label"
   check_counts("labels", counts, changed, 1L, views = list(row = function(z) z[1, ]))
   check_counts("real", counts * 1.0, changed * 1.0, 1L)
-  check_counts("factor", factor(rep(1:2, 2^17)), values, 0L)
+  groups <- factor(rep(1:2, 2^17))
+  relabeled <- groups
+  levels(relabeled) <- c("control", "treated")
+  check_counts("levels", groups, relabeled, 1L)
+  check_counts("factor", groups, values, 1L)
+  flags <- rep(c(TRUE, FALSE, NA), length.out = 2^18 + 1L)
+  bytes <- rep(as.raw(0:255), length.out = 2^20 + 1L)
+  for (i in 0:3) {
+    x <- list(raw(32716 + i), flags, bytes)
+    y <- x
+    y[[2]][c(1, 8184:8200, length(flags))] <- FALSE
+    y[[3]][c(1, 32752:32784, length(bytes))] <- as.raw(17)
+    check_counts(paste0("small", i), x, y, 2L)
+  }
+  check_counts("moved", list(raw(7), flags, bytes), list(raw(11), flags, bytes), 2L)
   if (requireNamespace("data.table", quietly = TRUE)) {
     table <- data.table::data.table(n = rep(4L, 2^19 + 1L))
     options(rdstore.threads = 4L)
@@ -150,9 +164,9 @@ test_counts <- function() {
   counts <- matrix(rep(values, 2L), nrow(sp), ncol(sp), dimnames = dimnames(sp))
   multi <- SummarizedExperiment::SummarizedExperiment(assays = list(counts, sp))
   check_counts("multi", multi, multi, 3L)
-  # A standalone SimpleList is outside the recognized assay path.
+  # The same value slots are eligible outside an assay container.
   other <- S4Vectors::SimpleList(counts = counts)
-  check_counts("other", other, other, 0L)
+  check_counts("other", other, other, 1L)
 }
 
 test_counts()
