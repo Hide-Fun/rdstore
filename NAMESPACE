@@ -1,0 +1,2 @@
+useDynLib(rdstore, .registration=TRUE)
+export(rd_save, rd_read, rd_info)

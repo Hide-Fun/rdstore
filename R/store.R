@@ -1,0 +1,103 @@
+key <- function(x) digest::digest(x, algo = "blake3", serialize = FALSE)
+
+index_path <- function(store, id) {
+    stopifnot(is.character(store), length(store) == 1L, !is.na(store), nzchar(store),
+              is.character(id), length(id) == 1L, !is.na(id),
+              grepl("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$", id))
+    file.path(store, "snapshots", paste0(id, ".rds"))
+}
+
+# A hard link publishes a complete file without replacing another writer's file.
+publish <- function(path, bytes, shared = FALSE) {
+    tmp <- tempfile(tmpdir = dirname(path))
+    on.exit(unlink(tmp))
+    writeBin(bytes, tmp)
+    if (file.size(tmp) != length(bytes)) stop("Incomplete write")
+    if (!suppressWarnings(file.link(tmp, path))) {
+        if (!shared || !file.exists(path)) stop("Cannot publish ", path)
+        return(FALSE)
+    }
+    TRUE
+}
+
+rd_save <- function(x, store, id, views = list()) {
+    path <- index_path(store, id)
+    if (file.exists(path)) stop("Snapshot already exists")
+    stopifnot(is.list(views))
+    if (length(views)) {
+        nm <- names(views)
+        stopifnot(!is.null(nm), !anyNA(nm), all(nzchar(nm)), !anyDuplicated(nm),
+                  all(vapply(views, is.function, logical(1))))
+    }
+    force(x)
+    values <- lapply(views, function(f) f(x))
+    blocks <- file.path(store, "blocks")
+    for (d in c(blocks, dirname(path)))
+        if (!dir.exists(d) && !dir.create(d, recursive = TRUE) && !dir.exists(d))
+            stop("Cannot create ", d)
+    added <- reused <- count <- 0
+    encode <- function(object) {
+        ids <- character(64L)
+        i <- 0L
+        emit <- function(b) {
+            h <- key(b)
+            i <<- i + 1L
+            if (i > length(ids)) length(ids) <<- 2L * length(ids)
+            ids[i] <<- h
+            dest <- file.path(blocks, h)
+            if (!file.exists(dest)) {
+                z <- memCompress(b, "zstd")
+                if (publish(dest, z, TRUE)) {
+                    added <<- added + length(z)
+                    count <<- count + 1
+                    return(invisible(NULL))
+                }
+            }
+            reused <<- reused + length(b)
+            invisible(NULL)
+        }
+        .Call(stream_write, object, emit)
+        ids[seq_len(i)]
+    }
+    idx <- list(version = 1L, full = encode(x), views = lapply(values, encode))
+    meta <- serialize(idx, NULL, version = 3)
+    publish(path, meta)
+    invisible(list(new_blocks = count, added_bytes = added + length(meta),
+                   reused_raw_bytes = reused))
+}
+
+index <- function(store, id) {
+    idx <- readRDS(index_path(store, id))
+    if (!identical(idx$version, 1L)) stop("Unknown format")
+    idx
+}
+
+rd_info <- function(store, id) {
+    idx <- index(store, id)
+    sizes <- function(h) sum(file.size(file.path(store, "blocks", unique(h))))
+    list(full_bytes = sizes(idx$full), view_bytes = vapply(idx$views, sizes, numeric(1)))
+}
+
+rd_read <- function(store, id, view = NULL) {
+    idx <- index(store, id)
+    ids <- idx$full
+    if (!is.null(view)) {
+        stopifnot(is.character(view), length(view) == 1L, view %in% names(idx$views))
+        ids <- idx$views[[view]]
+    }
+    stopifnot(length(ids) > 0L, all(grepl("^[0-9a-f]{64}$", ids)))
+    i <- 0L
+    fetch <- function() {
+        i <<- i + 1L
+        h <- ids[[i]]
+        path <- file.path(store, "blocks", h)
+        n <- file.size(path)
+        if (is.na(n) || n > 2^21) stop("Missing or oversized block ", h)
+        b <- memDecompress(readBin(path, "raw", n), "zstd")
+        if (!identical(key(b), h)) stop("Corrupt block ", h)
+        b
+    }
+    x <- .Call(stream_read, fetch)
+    if (i != length(ids)) stop("Trailing blocks")
+    x
+}
