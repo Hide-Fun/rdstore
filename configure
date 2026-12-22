@@ -1,0 +1,34 @@
+#!/bin/sh
+# Use the R backend if the system library is missing or targets a different
+# architecture from the compiler used by R.
+set -eu
+cppflags=
+libs=
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists 'libzstd >= 1.4'; then
+    cc=$("${R_HOME}/bin/R" CMD config CC)
+    includes=$(pkg-config --cflags libzstd)
+    link=$(pkg-config --libs libzstd)
+    probe=$(mktemp ./conftest.XXXXXX)
+    trap 'rm -f "$probe"' 0
+    if $cc -pthread $includes -x c - -o "$probe" $link <<'END'
+#include <zstd.h>
+int main(void) { return ZSTD_versionNumber() == 0; }
+END
+    then
+        cppflags="-pthread -DRDSTORE_NATIVE $includes"
+        libs="-pthread $link"
+    fi
+fi
+if test -n "$libs"; then
+    echo "rdstore: native BLAKE3 and Zstandard"
+else
+    echo "rdstore: using digest and R's Zstandard"
+fi
+cat > src/Makevars <<END
+PKG_CPPFLAGS = $cppflags
+PKG_CFLAGS = \$(C_VISIBILITY)
+PKG_LIBS = $libs
+
+all: \$(SHLIB)
+\$(OBJECTS): Makevars
+END

@@ -1,5 +1,16 @@
 key <- function(x) digest::digest(x, algo = "blake3", serialize = FALSE)
 
+codec_threads <- function() {
+  if (!.Call(native_available)) {
+    return(0L)
+  }
+  n <- getOption("rdstore.threads", 4L)
+  if (!is.numeric(n) || length(n) != 1L || !n %in% 0:8) {
+    stop("rdstore.threads must be an integer from 0 to 8")
+  }
+  as.integer(n)
+}
+
 index_path <- function(store, id) {
     stopifnot(is.character(store), length(store) == 1L, !is.na(store), nzchar(store),
               is.character(id), length(id) == 1L, !is.na(id),
@@ -29,6 +40,7 @@ rd_save <- function(x, store, id, views = list()) {
         stopifnot(!is.null(nm), !anyNA(nm), all(nzchar(nm)), !anyDuplicated(nm),
                   all(vapply(views, is.function, logical(1))))
     }
+    threads <- codec_threads()
     force(x)
     values <- lapply(views, function(f) f(x))
     blocks <- file.path(store, "blocks")
@@ -37,6 +49,13 @@ rd_save <- function(x, store, id, views = list()) {
             stop("Cannot create ", d)
     added <- reused <- count <- 0
     encode <- function(object) {
+        if (threads > 0L) {
+            result <- .Call(stream_write, object, path.expand(blocks), threads)
+            count <<- count + result$new_blocks
+            added <<- added + result$added_bytes
+            reused <<- reused + result$reused_raw_bytes
+            return(result$ids)
+        }
         ids <- character(64L)
         i <- 0L
         # Metadata and vector blocks often alternate. Keep just one of each.
@@ -66,7 +85,7 @@ rd_save <- function(x, store, id, views = list()) {
             reused <<- reused + length(b)
             invisible(NULL)
         }
-        .Call(stream_write, object, emit)
+        .Call(stream_write, object, emit, threads)
         ids[seq_len(i)]
     }
     idx <- list(version = 1L, full = encode(x), views = lapply(values, encode))
@@ -96,6 +115,11 @@ rd_read <- function(store, id, view = NULL) {
         ids <- idx$views[[view]]
     }
     stopifnot(length(ids) > 0L, all(grepl("^[0-9a-f]{64}$", ids)))
+    threads <- codec_threads()
+    if (threads > 0L) {
+        blocks <- path.expand(file.path(store, "blocks"))
+        return(.Call(stream_read, blocks, ids, threads))
+    }
     i <- 0L
     # Only retain verified bytes for this read, never across snapshots.
     recent <- list(NULL, NULL)
@@ -115,7 +139,7 @@ rd_read <- function(store, id, view = NULL) {
         hashes[[slot]] <<- h
         b
     }
-    x <- .Call(stream_read, fetch)
+    x <- .Call(stream_read, fetch, ids, threads)
     if (i != length(ids)) stop("Trailing blocks")
     x
 }

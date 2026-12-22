@@ -64,3 +64,61 @@ local({
   stopifnot(identical(err, paste0("Corrupt block ", shared)))
   unlink(path, recursive = TRUE)
 })
+
+# The v1 index, block keys and byte counts are shared across codecs.
+local({
+  old <- options(rdstore.threads = 0L)
+  on.exit(options(old))
+  path <- tempfile("rdstore-菌-")
+  on.exit(unlink(path, recursive = TRUE), add = TRUE)
+  x <- list(
+    raw(32767), raw(32768), raw(32769), raw(1048577),
+    rep(list(rep(0.5, 5000)), 90),
+    rep(c(1.25, NA_real_, -Inf), 2^17)
+  )
+  x[[5]][[70]][5000] <- -1
+  views <- list(n = length, first = function(x) x[[1]])
+  legacy <- rd_save(x, path, "legacy", views)
+  legacy_idx <- readRDS(file.path(path, "snapshots", "legacy.rds"))
+  stopifnot(length(legacy_idx$full) > 64L)
+  for (n in c(1L, 2L, 4L, 8L)) {
+    options(rdstore.threads = n)
+    id <- paste0("native", n)
+    stopifnot(
+      identical(rd_read(path, "legacy"), x),
+      identical(rd_read(path, "legacy", "first"), x[[1]])
+    )
+    result <- rd_save(x, path, id, views)
+    idx <- readRDS(file.path(path, "snapshots", paste0(id, ".rds")))
+    stopifnot(identical(idx, legacy_idx), result$new_blocks == 0)
+  }
+  other <- file.path(path, "new")
+  native <- rd_save(x, other, "first", views)
+  options(rdstore.threads = 0L)
+  stopifnot(
+    identical(rd_read(other, "first"), x),
+    identical(rd_read(other, "first", "n"), length(x)),
+    identical(native$new_blocks, legacy$new_blocks),
+    identical(native$reused_raw_bytes, legacy$reused_raw_bytes)
+  )
+})
+
+# Reject incomplete or excessive data, even if individual keys match.
+local({
+  path <- tempfile()
+  on.exit(unlink(path, recursive = TRUE))
+  rd_save(NULL, path, "empty")
+  idx <- readRDS(file.path(path, "snapshots", "empty.rds"))
+  expect_failure <- function(ids) {
+    idx$full <- ids
+    writeBin(serialize(idx, NULL), file.path(path, "snapshots", "invalid.rds"))
+    stopifnot(inherits(try(rd_read(path, "invalid"), silent = TRUE), "try-error"))
+  }
+  expect_failure(rep(idx$full, 4))
+  for (bytes in list(c(serialize(NULL, NULL), as.raw(0)), raw(2^20 + 1L))) {
+    id <- digest::digest(bytes, algo = "blake3", serialize = FALSE)
+    writeBin(memCompress(bytes, "zstd"), file.path(path, "blocks", id))
+    expect_failure(id)
+  }
+  stopifnot(is.null(rd_read(path, "empty")))
+})

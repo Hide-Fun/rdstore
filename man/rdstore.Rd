@@ -16,6 +16,19 @@ rd_info(store, id)
 \item{views}{Named list of pure functions of x. Each result is stored independently.}
 \item{view}{Exact view name or NULL to restore the complete object.}
 }
+\details{
+Both backends use the same version 1 store. On POSIX systems, installation
+enables native block processing if \code{pkg-config} finds \code{libzstd}
+1.4 or later and the compiler can link it. Otherwise the package uses \pkg{digest} and R's built-in
+Zstandard functions.
+
+Set \code{options(rdstore.threads = n)} to select block processing.
+Use 0 for the R backend, 1 for native processing on the calling thread,
+or 2 through 8 to limit the number of background workers per operation
+(default 4). Each worker needs its own buffers. Only the calling thread
+accesses R objects. Workers may complete out of order, but stored blocks
+are indexed in serialization order. Each read verifies blocks before use.
+}
 \value{Saving invisibly returns new block count, bytes added including the index, and uncompressed bytes reused. Reading returns the object or view. Information lists compressed block bytes per stream excluding the index.}
 \examples{
 path <- tempfile()
