@@ -76,7 +76,10 @@ const char *save_block(Codec *c, Block *b) {
     return publish(c->dir, b, c->compressed.data, n);
 }
 
-const char *load_block(Codec *c, Block *b) {
+// A zero result size defers an unexpected large frame to the single-block
+// reader. No unverified bytes from a deferred frame are handed to R.
+static const char *load(Codec *c, Block *b, size_t limit) {
+    b->size = 0;
     int fd = openat(c->dir, b->key, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     struct stat info;
     if (fd < 0) return "Missing or oversized block";
@@ -86,6 +89,10 @@ const char *load_block(Codec *c, Block *b) {
         return "Missing or oversized block";
     }
     size_t n = (size_t)info.st_size;
+    if (limit < BLOCK && n > ZSTD_compressBound(limit)) {
+        close(fd);
+        return NULL;
+    }
     if (!reserve_bytes(&c->compressed, n)) {
         close(fd);
         return "Out of memory";
@@ -103,6 +110,7 @@ const char *load_block(Codec *c, Block *b) {
     unsigned long long size = ZSTD_getFrameContentSize(c->compressed.data, n);
     if (size == ZSTD_CONTENTSIZE_UNKNOWN) size = BLOCK;
     if (!size || size > BLOCK) return "Invalid block";
+    if (size > limit) return NULL;
     if (!c->decoder) c->decoder = ZSTD_createDCtx();
     if (!c->decoder || !reserve_bytes(&b->raw, size)) return "Out of memory";
     size_t len = ZSTD_decompressDCtx(c->decoder, b->raw.data, size, c->compressed.data, n);
@@ -112,5 +120,13 @@ const char *load_block(Codec *c, Block *b) {
     if (strcmp(actual, b->key) != 0) return "Corrupt block";
     b->size = len;
     return NULL;
+}
+
+const char *load_block(Codec *c, Block *b) {
+    return load(c, b, BLOCK);
+}
+
+const char *load_small(Codec *c, Block *b) {
+    return load(c, b, PAIR_LIMIT);
 }
 #endif

@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <zstd.h>
 
+enum { PAIR_LIMIT = 64 * 1024 };
+
 typedef struct {
     unsigned char *data;
     size_t capacity;
@@ -27,5 +29,6 @@ int reserve_bytes(Buffer *buf, size_t n);
 void free_codec(Codec *c);
 const char *save_block(Codec *c, Block *b);
 const char *load_block(Codec *c, Block *b);
+const char *load_small(Codec *c, Block *b);
 
 #endif

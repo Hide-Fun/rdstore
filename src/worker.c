@@ -3,7 +3,18 @@
 #include <signal.h>
 #include <stdlib.h>
 
-// One outstanding block per worker. Only the calling thread touches R.
+// A request shares the codec, never the hash, frame or publication.
+static void execute(Worker *w, Work work) {
+    for (int i = 0; i < w->count; i++) {
+        w->error = work(&w->codec, &w->blocks[i]);
+        if (w->error) {
+            w->failed = i;
+            break;
+        }
+    }
+}
+
+// One outstanding request per worker. Only the calling thread touches R.
 // Completion is signalled by clearing work under the lock.
 static void *worker_loop(void *data) {
     Worker *w = data;
@@ -15,7 +26,7 @@ static void *worker_loop(void *data) {
     for (;;) {
         while (!w->work && !w->stop) pthread_cond_wait(&w->changed, &w->lock);
         if (w->stop) break;
-        w->error = w->work(&w->codec, &w->block);
+        execute(w, w->work);
         w->work = NULL;
         pthread_cond_signal(&w->changed);
     }
@@ -33,10 +44,11 @@ static int start_worker(Worker *w) {
     return 0;
 }
 
-void submit(Worker *w, Work work, int parallel) {
+void submit(Worker *w, Work work, int count, int parallel) {
+    w->count = count;
     if (parallel && !w->started) w->started = start_worker(w);
     if (!w->started) {
-        w->error = work(&w->codec, &w->block);
+        execute(w, work);
         return;
     }
     pthread_mutex_lock(&w->lock);
@@ -65,6 +77,6 @@ void free_worker(Worker *w) {
         pthread_mutex_destroy(&w->lock);
     }
     free_codec(&w->codec);
-    free(w->block.raw.data);
+    for (int i = 0; i < BATCH; i++) free(w->blocks[i].raw.data);
 }
 #endif

@@ -46,6 +46,13 @@ to 32 KiB. Each block in `blocks/` is named by the BLAKE3 hash of its raw
 bytes. Only new blocks are compressed with Zstandard. The index in
 `snapshots/` is published last. An existing snapshot ID cannot be replaced.
 
+Native workers can process two blocks of up to 64 KiB per request.
+Each block still has its own hash, Zstandard frame and file. Parallel reads
+of at least 64 blocks sample the first eight. If all eight are small,
+read-ahead skips IDs repeated within the previous three positions and
+reuses their verified bytes. A larger frame switches the rest of the
+stream back to single-block requests.
+
 Use pure view functions. Large views may increase storage and peak memory.
 Reading an item outside the saved views requires a full restore. Environment
 identity is not preserved between separate streams. As with RDS, restored

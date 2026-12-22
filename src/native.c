@@ -2,52 +2,90 @@
 #include "stream.h"
 #include "worker.h"
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-enum { MAX_WORKERS = 8 };
+enum {
+    MAX_WORKERS = 8,
+    MIN_IDS = 64,
+    PROBE = 8,
+    HISTORY = 3
+};
 
 typedef struct {
     Worker worker;
-    R_xlen_t position; // One-based index of pending write or last scheduled read.
+    R_xlen_t position[BATCH]; // One-based v1 positions, including a partial request.
 } Slot;
+
+typedef struct {
+    Slot *slot;
+    Block *block;
+} Previous;
+
+typedef struct {
+    Block block;
+    R_xlen_t last;
+} Verified;
 
 typedef struct {
     SEXP x, ids;
     const char *path;
     int dir, threads, cursor;
-    Slot slots[MAX_WORKERS], small, *previous;
-    Slot *window[MAX_WORKERS];
+    Slot slots[MAX_WORKERS];
     R_xlen_t i, scheduled;
+    // Writer state.
+    Previous previous[2];
+    Block repeated[2];
+    int buffered;
     double count, added, reused;
     PROTECT_INDEX index;
+    // Reader state.
+    Slot *window[MAX_WORKERS];
+    Verified recent[HISTORY];
+    int batch_reads;
+    Block partner;
+    R_xlen_t partner_at;
 } Store;
 
 static void cleanup(void *data) {
     Store *s = data;
     for (int i = 0; i < MAX_WORKERS; i++) free_worker(&s->slots[i].worker);
-    free_worker(&s->small.worker);
+    for (int i = 0; i < HISTORY; i++) free(s->recent[i].block.raw.data);
+    for (int i = 0; i < 2; i++) free(s->repeated[i].raw.data);
+    free(s->partner.raw.data);
     if (s->dir >= 0) close(s->dir);
 }
 
 static void check(Slot *slot) {
-    const char *error = wait_for_block(&slot->worker);
-    if (error) Rf_error("%s %s", error, slot->worker.block.key);
+    Worker *w = &slot->worker;
+    const char *error = wait_for_block(w);
+    if (error) Rf_error("%s %s", error, w->blocks[w->failed].key);
 }
 
 // Only the main thread constructs the index, always in serialization order.
 static void finish_write(Store *s, Slot *slot) {
-    if (!slot->position) return;
+    if (!slot->position[0]) return;
     check(slot);
-    Block *b = &slot->worker.block;
-    SET_STRING_ELT(s->ids, slot->position - 1, Rf_mkChar(b->key));
-    if (b->added) {
-        s->count++;
-        s->added += b->added;
-    } else {
-        s->reused += b->size;
+    for (int j = 0; j < slot->worker.count; j++) {
+        Block *b = &slot->worker.blocks[j];
+        SET_STRING_ELT(s->ids, slot->position[j] - 1, Rf_mkChar(b->key));
+        if (b->added) {
+            s->count++;
+            s->added += b->added;
+        } else {
+            s->reused += b->size;
+        }
+        slot->position[j] = 0;
     }
-    slot->position = 0;
+}
+
+static void dispatch_write(Store *s, int parallel) {
+    if (!s->buffered) return;
+    Slot *slot = &s->slots[s->cursor];
+    submit(&slot->worker, save_block, s->buffered, parallel && s->threads > 1);
+    s->cursor = (s->cursor + 1) % s->threads;
+    s->buffered = 0;
 }
 
 static void emit(void *data, const unsigned char *bytes, int n) {
@@ -57,68 +95,194 @@ static void emit(void *data, const unsigned char *bytes, int n) {
         REPROTECT(s->ids = Rf_xlengthgets(s->ids, 2 * s->i), s->index);
     }
 
-    // Workers only read the raw input. A matching pending block can be
-    // reused once its publication succeeds, including for repeated metadata.
-    Slot *prev = n < LARGE ? &s->small : s->previous;
-    if (prev && prev->worker.block.size == (size_t)n &&
-        !memcmp(prev->worker.block.raw.data, bytes, n)) {
-        finish_write(s, prev);
-        const char *key = prev->worker.block.key;
-        if (faccessat(s->dir, key, F_OK, 0) == 0) {
-            SET_STRING_ELT(s->ids, s->i++, Rf_mkChar(key));
-            s->reused += n;
-            return;
+    // Keep a confirmed repeat in each size class, independently of the
+    // rotating slots. A one-off edit must not evict a long run of repeats.
+    Previous *prev = &s->previous[n >= LARGE];
+    Block *cached = &s->repeated[n >= LARGE];
+    const char *saved = NULL;
+    if (cached->size == (size_t)n && !memcmp(cached->raw.data, bytes, n)) {
+        if (prev->slot == &s->slots[s->cursor]) dispatch_write(s, 1);
+        saved = cached->key;
+    } else if (prev->block && prev->block->size == (size_t)n &&
+               !memcmp(prev->block->raw.data, bytes, n)) {
+        // Start any pending partner before waiting for publication.
+        dispatch_write(s, 1);
+        finish_write(s, prev->slot);
+        saved = prev->block->key;
+        if (n <= PAIR_LIMIT) {
+            if (!reserve_bytes(&cached->raw, n)) Rf_error("Out of memory");
+            memcpy(cached->raw.data, bytes, n);
+            memcpy(cached->key, saved, sizeof(cached->key));
+            cached->size = n;
         }
     }
-    Slot *slot = &s->small;
-    if (n >= LARGE) {
-        slot = &s->slots[s->cursor];
-        s->cursor = (s->cursor + 1) % s->threads;
-        s->previous = slot;
+    if (saved && faccessat(s->dir, saved, F_OK, 0) == 0) {
+        SET_STRING_ELT(s->ids, s->i++, Rf_mkChar(saved));
+        s->reused += n;
+        return;
     }
-    finish_write(s, slot);
-    Block *b = &slot->worker.block;
+
+    // Fill idle workers before pairing small blocks. Keep a lone view
+    // synchronous by waiting until a second input actually arrives.
+    if (n > PAIR_LIMIT || (s->threads > 1 && s->i <= s->threads))
+        dispatch_write(s, 1);
+    Slot *slot = &s->slots[s->cursor];
+    if (!s->buffered) {
+        finish_write(s, slot);
+        for (int k = 0; k < 2; k++) {
+            if (s->previous[k].slot == slot) s->previous[k] = (Previous){0};
+        }
+    }
+    Block *b = &slot->worker.blocks[s->buffered];
     if (!reserve_bytes(&b->raw, n)) Rf_error("Out of memory");
     memcpy(b->raw.data, bytes, n);
     b->size = n;
-    slot->position = ++s->i;
-    submit(&slot->worker, save_block, n >= LARGE && s->threads > 1);
+    *prev = (Previous){slot, b};
+    slot->position[s->buffered++] = ++s->i;
+    if (n > PAIR_LIMIT || s->buffered == BATCH) dispatch_write(s, 1);
 }
 
-// Never evict bytes still needed in the read-ahead window. Identical IDs
-// within that window share one verification and one decoded buffer.
-static Slot *schedule(Store *s, R_xlen_t i) {
+static const char *block_id(Store *s, R_xlen_t i) {
     const char *key = CHAR(STRING_ELT(s->ids, i));
     if (strlen(key) != 64 || strspn(key, "0123456789abcdef") != 64)
         Rf_error("Invalid block ID");
+    return key;
+}
+
+// Ordinary single-block requests, also used to sample long streams.
+static Slot *schedule_one(Store *s, R_xlen_t i) {
+    const char *key = block_id(s, i);
     Slot *oldest = &s->slots[0];
     int capacity = s->threads == 1 ? 2 : s->threads;
     for (int k = 0; k < capacity; k++) {
         Slot *slot = &s->slots[k];
-        if (!strcmp(slot->worker.block.key, key)) {
-            slot->position = i + 1;
+        if (!strcmp(slot->worker.blocks[0].key, key)) {
+            slot->position[0] = i + 1;
             return slot;
         }
-        if (slot->position < oldest->position) oldest = slot;
+        if (slot->position[0] < oldest->position[0]) oldest = slot;
     }
     check(oldest);
-    memcpy(oldest->worker.block.key, key, 65);
-    oldest->position = i + 1;
-    submit(&oldest->worker, load_block, s->threads > 1);
+    memcpy(oldest->worker.blocks[0].key, key, 65);
+    oldest->position[0] = i + 1;
+    submit(&oldest->worker, load_block, 1, s->threads > 1);
     return oldest;
+}
+
+// Skip recent repeats without occupying a worker. The decoder retains
+// exactly enough verified blocks to resolve these positions, including runs.
+static void refill(Store *s, Slot *slot) {
+    int count = 0;
+    slot->position[0] = 0;
+    while (count < BATCH && s->scheduled < XLENGTH(s->ids)) {
+        R_xlen_t i = s->scheduled++;
+        if (!(i % 1024)) R_CheckUserInterrupt();
+        SEXP id = STRING_ELT(s->ids, i);
+        int duplicate = 0;
+        for (int j = 1; j <= HISTORY && i - j >= PROBE - s->threads; j++) {
+            if (id == STRING_ELT(s->ids, i - j)) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        memcpy(slot->worker.blocks[count].key, block_id(s, i), 65);
+        slot->position[count++] = i + 1;
+    }
+    if (count) submit(&slot->worker, load_small, count, 1);
+}
+
+static void swap_blocks(Block *a, Block *b) {
+    Block tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+static Block *next_small(Store *s) {
+    if (s->i == PROBE) {
+        // The probe has finished. Its single-block window retains at least
+        // the last min(threads, HISTORY) positions needed across the switch.
+        for (int k = 0; k < s->threads; k++) {
+            Slot *slot = &s->slots[k];
+            R_xlen_t at = slot->position[0];
+            if (at > PROBE - HISTORY) {
+                Verified *item = &s->recent[PROBE - at];
+                swap_blocks(&item->block, &slot->worker.blocks[0]);
+                item->last = at;
+            }
+            refill(s, slot);
+        }
+    }
+    Slot *slot = &s->slots[s->cursor];
+    Verified *oldest = &s->recent[0];
+    R_xlen_t next = s->partner_at ? s->partner_at : slot->position[0];
+    if (next != s->i + 1) {
+        const char *key = CHAR(STRING_ELT(s->ids, s->i));
+        for (int k = 0; k < HISTORY; k++) {
+            Verified *item = &s->recent[k];
+            if (item->last && !strcmp(item->block.key, key)) {
+                item->last = s->i + 1;
+                return &item->block;
+            }
+        }
+        Rf_error("Missing verified block");
+    }
+
+    if (!s->partner_at) check(slot);
+    Block *b = s->partner_at ? &s->partner : &slot->worker.blocks[0];
+    if (!b->size) return NULL;
+    for (int k = 1; k < HISTORY; k++)
+        if (s->recent[k].last < oldest->last) oldest = &s->recent[k];
+    // Transfer ownership, so a worker can refill while R consumes the bytes.
+    swap_blocks(&oldest->block, b);
+    oldest->last = s->i + 1;
+    if (s->partner_at) {
+        s->partner_at = 0;
+    } else {
+        // Release both buffers at once, including the second result that
+        // R will request after consuming this block and any intervening IDs.
+        if (slot->worker.count == 2) {
+            swap_blocks(&s->partner, &slot->worker.blocks[1]);
+            s->partner_at = slot->position[1];
+        }
+        refill(s, slot);
+        s->cursor = (s->cursor + 1) % s->threads;
+    }
+    return &oldest->block;
 }
 
 static const unsigned char *fetch(void *data, int *n) {
     Store *s = data;
     if (s->i == XLENGTH(s->ids)) Rf_error("Missing block ID");
-    while (s->scheduled < XLENGTH(s->ids) && s->scheduled - s->i < s->threads) {
-        s->window[s->scheduled % s->threads] = schedule(s, s->scheduled);
+    if (s->batch_reads && s->i >= PROBE) {
+        Block *b = next_small(s);
+        if (b) {
+            s->i++;
+            *n = (int)b->size;
+            return b->raw.data;
+        }
+        // v1 indexes omit lengths. A later oversized request must be retried
+        // alone. Discard speculative keys before resuming at this exact ID.
+        for (int k = 0; k < s->threads; k++) {
+            Slot *slot = &s->slots[k];
+            check(slot);
+            slot->worker.blocks[0].key[0] = 0;
+            slot->position[0] = 0;
+        }
+        s->scheduled = s->i;
+        s->batch_reads = 0;
+    }
+    R_xlen_t stop = s->batch_reads ? PROBE : XLENGTH(s->ids);
+    while (s->scheduled < stop && s->scheduled - s->i < s->threads) {
+        s->window[s->scheduled % s->threads] = schedule_one(s, s->scheduled);
         s->scheduled++;
     }
     Slot *slot = s->window[s->i++ % s->threads];
     check(slot);
-    *n = (int)slot->worker.block.size;
-    return slot->worker.block.raw.data;
+    Block *b = &slot->worker.blocks[0];
+    if (b->size > PAIR_LIMIT) s->batch_reads = 0;
+    *n = (int)b->size;
+    return b->raw.data;
 }
 
 static SEXP run(void *data) {
@@ -126,9 +290,9 @@ static SEXP run(void *data) {
     s->dir = open(s->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (s->dir < 0) Rf_error("Cannot open block directory %s", s->path);
     for (int i = 0; i < MAX_WORKERS; i++) s->slots[i].worker.codec.dir = s->dir;
-    s->small.worker.codec.dir = s->dir;
     if (s->ids != R_NilValue) {
         if (XLENGTH(s->ids) < 4) s->threads = 1;
+        s->batch_reads = s->threads > 1 && XLENGTH(s->ids) >= MIN_IDS;
         SEXP x = PROTECT(rd_unserialize(s, fetch));
         if (s->i != XLENGTH(s->ids)) Rf_error("Trailing blocks");
         UNPROTECT(1);
@@ -136,7 +300,7 @@ static SEXP run(void *data) {
     }
     PROTECT_WITH_INDEX(s->ids = Rf_allocVector(STRSXP, 64), &s->index);
     rd_serialize(s->x, s, emit);
-    finish_write(s, &s->small);
+    dispatch_write(s, s->i > 1);
     for (int k = 0; k < s->threads; k++) finish_write(s, &s->slots[k]);
     const char *names[] = {"ids", "new_blocks", "added_bytes", "reused_raw_bytes", ""};
     SEXP result = PROTECT(Rf_mkNamed(VECSXP, names));
