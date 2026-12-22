@@ -31,6 +31,8 @@ publish <- function(path, bytes, shared = FALSE) {
     TRUE
 }
 
+session_cache <- new.env(parent = emptyenv())
+
 rd_save <- function(x, store, id, views = list()) {
     path <- index_path(store, id)
     if (file.exists(path)) stop("Snapshot already exists")
@@ -48,9 +50,13 @@ rd_save <- function(x, store, id, views = list()) {
         if (!dir.exists(d) && !dir.create(d, recursive = TRUE) && !dir.exists(d))
             stop("Cannot create ", d)
     added <- reused <- count <- 0
-    encode <- function(object) {
+    reuse <- threads > 0L && isTRUE(getOption("rdstore.reuse", FALSE))
+    entry <- if (reuse) session_cache$entry
+    if (reuse && is.null(entry)) entry <- list()
+    encode <- function(object, cache = NULL) {
         if (threads > 0L) {
-            result <- .Call(stream_write, object, path.expand(blocks), threads)
+            result <- .Call(stream_write, object, path.expand(blocks), threads, cache)
+            if (!is.null(cache)) entry <<- result$cache
             count <<- count + result$new_blocks
             added <<- added + result$added_bytes
             reused <<- reused + result$reused_raw_bytes
@@ -85,12 +91,13 @@ rd_save <- function(x, store, id, views = list()) {
             reused <<- reused + length(b)
             invisible(NULL)
         }
-        .Call(stream_write, object, emit, threads)
+        .Call(stream_write, object, emit, threads, NULL)
         ids[seq_len(i)]
     }
-    idx <- list(version = 1L, full = encode(x), views = lapply(values, encode))
+    idx <- list(version = 1L, full = encode(x, entry), views = lapply(values, encode))
     meta <- serialize(idx, NULL, version = 3)
     publish(path, meta)
+    session_cache$entry <- entry
     invisible(list(new_blocks = count, added_bytes = added + length(meta),
                    reused_raw_bytes = reused))
 }

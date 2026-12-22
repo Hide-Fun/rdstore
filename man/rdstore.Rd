@@ -28,6 +28,23 @@ or 2 through 8 to limit the number of background workers per operation
 (default 4). Each worker needs its own buffers. Only the calling thread
 accesses R objects. Workers may complete out of order, but stored blocks
 are indexed in serialization order. Each read verifies blocks before use.
+
+With the native backend, set \code{options(rdstore.reuse = TRUE)} before
+the first save to cache array blocks in this session (default off).
+Eligible objects are ordinary unclassed double vectors and arrays of at
+least 1 MiB with no attributes except plain dimensions. The cache follows
+list elements up to 32 levels deep. Each occurrence counts toward a 64 MiB
+payload budget in traversal order. Set \code{options(rdstore.reuse_mib = 256L)}
+to raise the limit (integer range 1 to 256 MiB).
+
+The first save copies eligible data into private blocks. Later saves
+compare the current bytes with those copies before reusing a block, even
+after in-place changes. The entire array is scanned. Short tails sharing
+a block with metadata are encoded again. Views are always recomputed.
+A full replacement can require space for both old and new copies.
+Only a successful save replaces the cache. A successful save with reuse
+disabled or the R backend clears it. Reuse does not change the store format
+or read-time verification.
 }
 \value{Saving invisibly returns new block count, bytes added including the index, and uncompressed bytes reused. Reading returns the object or view. Information lists compressed block bytes per stream excluding the index.}
 \examples{

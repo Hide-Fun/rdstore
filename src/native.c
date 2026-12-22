@@ -29,7 +29,7 @@ typedef struct {
 } Verified;
 
 typedef struct {
-    SEXP x, ids;
+    SEXP x, ids, cache;
     const char *path;
     int dir, threads, cursor;
     Slot slots[MAX_WORKERS];
@@ -88,11 +88,17 @@ static void dispatch_write(Store *s, int parallel) {
     s->buffered = 0;
 }
 
-static void emit(void *data, const unsigned char *bytes, int n) {
+static void emit(void *data, const unsigned char *bytes, int n, SEXP key) {
     Store *s = data;
     if (s->i == XLENGTH(s->ids)) {
         if (s->i > R_XLEN_T_MAX / 2) Rf_error("Too many blocks");
         REPROTECT(s->ids = Rf_xlengthgets(s->ids, 2 * s->i), s->index);
+    }
+
+    if (key != R_NilValue) {
+        SET_STRING_ELT(s->ids, s->i++, key);
+        s->reused += n;
+        return;
     }
 
     // Keep a confirmed repeat in each size class, independently of the
@@ -299,26 +305,37 @@ static SEXP run(void *data) {
         return x;
     }
     PROTECT_WITH_INDEX(s->ids = Rf_allocVector(STRSXP, 64), &s->index);
-    rd_serialize(s->x, s, emit);
+    Reuse r = {0};
+    SEXP proxy = PROTECT(rd_prepare(s->x, s->cache, s->dir, &r));
+    // Root staged blocks until all workers have supplied their v1 keys.
+    SEXP staged = PROTECT(r.count ? Rf_allocVector(VECSXP, r.count) : R_NilValue);
+    for (int i = 0; i < r.count; i++) {
+        Leaf *leaf = &r.leaves[i];
+        int n = (leaf->bytes + BLOCK - 1) / BLOCK;
+        leaf->parts = Rf_allocVector(VECSXP, n);
+        SET_VECTOR_ELT(staged, i, leaf->parts);
+    }
+    rd_serialize(proxy, s, emit, r.count ? &r : NULL);
     dispatch_write(s, s->i > 1);
     for (int k = 0; k < s->threads; k++) finish_write(s, &s->slots[k]);
-    const char *names[] = {"ids", "new_blocks", "added_bytes", "reused_raw_bytes", ""};
+    const char *names[] = {"ids", "new_blocks", "added_bytes", "reused_raw_bytes", "cache", ""};
     SEXP result = PROTECT(Rf_mkNamed(VECSXP, names));
     SET_VECTOR_ELT(result, 0, Rf_xlengthgets(s->ids, s->i));
+    SET_VECTOR_ELT(result, 4, rd_cache(&r, VECTOR_ELT(result, 0)));
     SET_VECTOR_ELT(result, 1, Rf_ScalarReal(s->count));
     SET_VECTOR_ELT(result, 2, Rf_ScalarReal(s->added));
     SET_VECTOR_ELT(result, 3, Rf_ScalarReal(s->reused));
-    UNPROTECT(2);
+    UNPROTECT(4);
     return result;
 }
 
-SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads) {
+SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache) {
     if (XLENGTH(path) != 1 || STRING_ELT(path, 0) == NA_STRING)
         Rf_error("Invalid block directory");
     if (ids != R_NilValue && TYPEOF(ids) != STRSXP) Rf_error("Invalid block IDs");
     int count = Rf_asInteger(threads);
     if (count < 1 || count > MAX_WORKERS) Rf_error("Invalid worker count");
-    Store s = {.x = x, .ids = ids, .path = Rf_translateChar(STRING_ELT(path, 0)),
+    Store s = {.x = x, .cache = cache, .ids = ids, .path = Rf_translateChar(STRING_ELT(path, 0)),
                .dir = -1, .threads = count};
     return R_ExecWithCleanup(run, &s, cleanup, &s);
 }

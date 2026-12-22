@@ -7,13 +7,30 @@
 
 enum { BLOCK = 1048576, LARGE = 32768 };
 
-typedef void (*Emit)(void *data, const unsigned char *bytes, int n);
+// A cached key replaces the raw bytes when the block is unchanged.
+typedef void (*Emit)(void *data, const unsigned char *bytes, int n, SEXP key);
 typedef const unsigned char *(*Fetch)(void *data, int *n);
 
-void rd_serialize(SEXP x, void *data, Emit emit);
+// Positions are in the complete stream, including reused blocks.
+typedef struct {
+    SEXP value, marker, entry, parts;
+    R_xlen_t start;
+    int bytes, body, tail;
+    unsigned char header[8];
+} Leaf;
+
+enum { DEFAULT_MIB = 64, MAX_MIB = 256, MAX_DEPTH = 32 };
+typedef struct {
+    Leaf *leaves, *capture;
+    int count, next, remaining;
+} Reuse;
+
+void rd_serialize(SEXP x, void *data, Emit emit, Reuse *reuse);
 SEXP rd_unserialize(void *data, Fetch fetch);
 
 #ifdef RDSTORE_NATIVE
-SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads);
+SEXP rd_prepare(SEXP x, SEXP cache, int dir, Reuse *r);
+SEXP rd_cache(Reuse *r, SEXP ids);
+SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache);
 #endif
 #endif

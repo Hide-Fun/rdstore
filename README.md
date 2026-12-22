@@ -38,6 +38,67 @@ their compression contexts and buffers. The calling thread handles all R
 objects, view functions, serialization and index ordering. Consider one
 worker when running many R processes concurrently.
 
+## Reusing unchanged double arrays
+
+For repeated saves in one R session with the native backend, enable
+`rdstore.reuse` before the first save. It is **off by default**. A warm
+cache can skip XDR conversion and hashing for unchanged array blocks.
+The v1 files and the checks on read are the same with either setting.
+
+```r
+options(rdstore.reuse = TRUE)
+fit$chains <- list(list(matrix(rnorm(2^21), ncol = 8)), list(rnorm(2^21)))
+rd_save(fit, store, "draws", views)
+fit$chains[[1]][[1]][1] <- 99
+rd_save(fit, store, "updated", views)
+options(rdstore.reuse = FALSE)
+```
+
+The cache covers ordinary, unclassed double vectors and arrays of at least
+1 MiB with no attributes except plain dimensions. It follows list elements
+up to 32 levels deep. The payload budget is **64 MiB** by default. Use
+`options(rdstore.reuse_mib = 256L)` to raise it (integer range 1–256).
+Each occurrence counts in traversal order. Arrays that do not fit take
+the normal path. Views are always recomputed and saved independently.
+
+The first save creates private copies of the data blocks. Later saves
+compare the current bytes with those copies, even if a column was changed
+in place or arrays were reordered. A small sample helps choose a candidate.
+Every reused block must match in full, including signed zeros and NaN
+payloads. Short tails that share a block with metadata are re-encoded.
+Missing files trigger normal processing of the affected array.
+
+Allow memory for the cache in addition to the input and worker buffers.
+Unchanged blocks can share storage across saves, as can consecutive equal
+blocks within an array. A full replacement can temporarily require both
+old and new copies. The first save can be slower, and even a one-element
+change requires scanning the array. Only a successful save replaces the
+cache. The next successful save with reuse disabled or the R backend
+clears it.
+
+### Repeated-save timings
+
+Run `Rscript --vanilla inst/compare-blocks.R 64 7` with the matrix size
+in MiB and the number of pairs. Each pair uses the same starting matrix in
+an `lm` with two views. The script alternates the order, raises the budget
+as needed, checks restoration and verifies that each edit adds one block.
+Edits cover positions from the first through the last element.
+
+Median elapsed milliseconds over seven pairs on Apple Silicon with R 4.6.0,
+Zstandard 1.5.7 and four workers. The update includes R assignment, copying
+and saving. Initial saves and cache setup are excluded. The OS file cache
+was not controlled.
+
+| Matrix | Unchanged off | Unchanged on | Update off | Update on |
+| --- | ---: | ---: | ---: | ---: |
+| 16 MiB | 12.24 | 2.31 | 13.02 | 5.32 |
+| 64 MiB | 38.98 | 4.16 | 41.00 | 7.05 |
+| 256 MiB | 156.42 | 11.24 | 164.24 | 16.64 |
+
+Use `inst/compare-reuse.R` for coefficient updates and
+`inst/compare-nested.R` for edits to four nested matrices. Pass
+`4 5 replace` to the latter for five pairs replacing a whole 4 MiB matrix.
+
 ## Storage and integrity
 
 The full object and each view use R's XDR serialization version 3. Runs of
