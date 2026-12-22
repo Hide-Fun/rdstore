@@ -146,7 +146,8 @@ rd_read <- function(store, id, view = NULL) {
         hashes[[slot]] <<- h
         b
     }
-    x <- .Call(stream_read, fetch, ids, threads)
+    # A bare missing-argument symbol would make the local binding unreadable.
+    result <- list(.Call(stream_read, fetch, ids, threads))
     if (i != length(ids)) stop("Trailing blocks")
-    x
+    result[[1L]]
 }

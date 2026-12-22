@@ -170,6 +170,21 @@ saves of that input. Sampling can miss short peaks.
 | dgCMatrix | 15.01 | 1.168 → 0.144 | 764.6 → 777.6 |
 | SummarizedExperiment | 15.01 | 1.171 → 0.149 | 760.3 → 770.6 |
 
+## Compatibility with `saveRDS()`
+
+The compatibility target is the object restored by `readRDS()` after
+`saveRDS()` with binary serialization version 3 and no `refhook`. Objects
+outside the array cache still use R serialization. Read snapshots with
+`rd_read()`. The `.rds` file in `snapshots/` contains the index only.
+
+Run `Rscript --vanilla tests/rds.R` after installation. The test compares
+the decompressed blocks in order with the bytes written by `saveRDS()` to
+a binary connection. It also compares full and view reads with `readRDS()`,
+including shared references, cycles, closures and delayed bindings.
+It covers the R backend and, when available, native processing with one
+and four workers and two successive saves with reuse enabled. Cases for
+data.table, Matrix and SummarizedExperiment run when installed.
+
 ## Storage and integrity
 
 The full object and each view use R's XDR serialization version 3. Runs of
