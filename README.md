@@ -42,7 +42,7 @@ their compression contexts and buffers. The calling thread handles all R
 objects, view functions, serialization and index ordering. Consider one
 worker when running many R processes concurrently.
 
-## Reusing unchanged double arrays
+## Reusing unchanged arrays
 
 For repeated saves in one R session with the native backend, enable
 `rdstore.reuse` before the first save. It is **off by default**. A warm
@@ -58,19 +58,34 @@ rd_save(fit, store, "updated", views)
 options(rdstore.reuse = FALSE)
 ```
 
-The cache covers ordinary, unclassed double vectors and arrays of at least
-1 MiB with no attributes except plain dimensions. It follows list elements
-up to 32 levels deep. The payload budget is **64 MiB** by default. Use
+The cache covers ordinary, unclassed integer and double vectors and arrays
+of at least 1 MiB with no attributes except plain dimensions and dimension
+names. It follows list elements and selected S4 slots up to 32 levels deep.
+The payload budget is **64 MiB** by default. Use
 `options(rdstore.reuse_mib = 256L)` to raise it (integer range 1–256).
 Each occurrence counts in traversal order. Arrays that do not fit take
 the normal path. Views are always recomputed and saved independently.
+
+| Object | Eligible data |
+| --- | --- |
+| Integer or double matrix | Values, including matrices with row and column labels |
+| Matrix `dgCMatrix`, `dgRMatrix`, `dgTMatrix` | Ordinary index, pointer and value vectors (`i`, `j`, `p`, `x` where present) |
+| `SummarizedExperiment`, `RangedSummarizedExperiment` | Eligible assays stored in `SimpleAssays` backed by an S4Vectors `SimpleList` |
+
+The minimum size applies to each vector separately. Other S4 classes,
+reference objects, metadata and labels follow normal R serialization.
+Integer payloads share the 32 KiB stream with metadata. Only complete
+interior blocks can reuse keys. A change in the length of preceding
+metadata can shift all their boundaries and require re-encoding.
 
 The first save creates private copies of the data blocks. Later saves
 compare the current bytes with those copies, even if a column was changed
 in place or arrays were reordered. A small sample helps choose a candidate.
 Every reused block must match in full, including signed zeros and NaN
 payloads. Short tails that share a block with metadata are re-encoded.
-Missing files trigger normal processing of the affected array.
+Missing files trigger normal processing of the affected array. For 64 or
+more cached keys, up to four of the configured workers can check existing
+file paths in parallel.
 
 Allow memory for the cache in addition to the input and worker buffers.
 Unchanged blocks can share storage across saves, as can consecutive equal
@@ -80,7 +95,7 @@ change requires scanning the array. Only a successful save replaces the
 cache. The next successful save with reuse disabled or the R backend
 clears it.
 
-### Repeated-save timings
+### Repeated saves of double matrices
 
 Run `Rscript --vanilla inst/compare-blocks.R 64 7` with the matrix size
 in MiB and the number of pairs. Each pair uses the same starting matrix in
@@ -156,7 +171,8 @@ can differ.
 
 Run `Rscript --vanilla tests/roundtrip.R` to check cross-backend reuse,
 snapshot and view restoration, shared and cyclic references, and rejection
-of missing, damaged or excessive data.
+of missing, damaged or excessive data. Run `tests/reuse.R` and
+`tests/counts.R` with the same command for the cache and count matrix tests.
 
 ## License
 

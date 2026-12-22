@@ -9,7 +9,7 @@ Description: Stores streamed R serialization blocks and separately readable
 License: MIT + file LICENSE
 Depends: R (>= 4.5.0)
 Imports: digest (>= 0.6.37)
-Suggests: data.table
+Suggests: data.table, Matrix, S4Vectors, SummarizedExperiment
 SystemRequirements: R with Zstandard support. Optional native backend on
     POSIX systems with pkg-config, libzstd (>= 1.4.0) and POSIX threads.
 Encoding: UTF-8

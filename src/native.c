@@ -5,10 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 enum {
     MAX_WORKERS = 8,
     MIN_IDS = 64,
+    CHECK_WORKERS = 4, // More parallel metadata lookups can increase latency.
     PROBE = 8,
     HISTORY = 3
 };
@@ -28,7 +30,7 @@ typedef struct {
     R_xlen_t last;
 } Verified;
 
-typedef struct {
+struct Store {
     SEXP x, ids, cache;
     const char *path;
     int dir, threads, cursor;
@@ -46,7 +48,61 @@ typedef struct {
     int batch_reads;
     Block partner;
     R_xlen_t partner_at;
-} Store;
+};
+
+static int regular_file(int dir, const char *key) {
+    struct stat info;
+    return fstatat(dir, key, &info, 0) == 0 && S_ISREG(info.st_mode);
+}
+
+// Reuse idle write buffers for batches of fixed-width names. The workers
+// receive copied bytes only. A missing block is an ordinary cache miss.
+static const char *check_keys(Codec *c, Block *b) {
+    for (size_t offset = 0; offset < b->size; offset += sizeof(b->key)) {
+        if (!regular_file(c->dir, (const char *)b->raw.data + offset))
+            return "Unavailable cached block";
+    }
+    return NULL;
+}
+
+int rd_available(Store *s, SEXP keys) {
+    int n = LENGTH(keys);
+    int workers = n < MIN_IDS ? 1 : s->threads;
+    if (workers > CHECK_WORKERS) workers = CHECK_WORKERS;
+    SEXP last = R_NilValue;
+    for (int k = 0; k < workers; k++) {
+        int start = n * k / workers;
+        int end = n * (k + 1) / workers;
+        Block *b = &s->slots[k].worker.blocks[0];
+        if (workers > 1 && !reserve_bytes(&b->raw, (end - start) * sizeof(b->key)))
+            Rf_error("Out of memory");
+        b->size = 0;
+        for (int i = start; i < end; i++) {
+            SEXP id = STRING_ELT(keys, i);
+            if (id == last) continue;
+            last = id;
+            const char *key = CHAR(id);
+            if (strlen(key) != 64 || strspn(key, "0123456789abcdef") != 64) return 0;
+            if (workers == 1) {
+                if (!regular_file(s->dir, key)) return 0;
+            } else {
+                memcpy(b->raw.data + b->size, key, sizeof(b->key));
+                b->size += sizeof(b->key);
+            }
+        }
+    }
+    if (workers == 1) return 1;
+    for (int k = 0; k < workers; k++) {
+        Worker *w = &s->slots[k].worker;
+        if (w->blocks[0].size) submit(w, check_keys, 1, 1);
+    }
+    int ready = 1;
+    for (int k = 0; k < workers; k++) {
+        Worker *w = &s->slots[k].worker;
+        if (w->blocks[0].size && wait_for_block(w)) ready = 0;
+    }
+    return ready;
+}
 
 static void cleanup(void *data) {
     Store *s = data;
@@ -306,12 +362,13 @@ static SEXP run(void *data) {
     }
     PROTECT_WITH_INDEX(s->ids = Rf_allocVector(STRSXP, 64), &s->index);
     Reuse r = {0};
-    SEXP proxy = PROTECT(rd_prepare(s->x, s->cache, s->dir, &r));
+    SEXP proxy = PROTECT(rd_prepare(s->x, s->cache, s, &r));
     // Root staged blocks until all workers have supplied their v1 keys.
     SEXP staged = PROTECT(r.count ? Rf_allocVector(VECSXP, r.count) : R_NilValue);
     for (int i = 0; i < r.count; i++) {
         Leaf *leaf = &r.leaves[i];
-        int n = (leaf->bytes + BLOCK - 1) / BLOCK;
+        int unit = rd_unit(leaf);
+        int n = (leaf->bytes + unit - 1) / unit;
         leaf->parts = Rf_allocVector(VECSXP, n);
         SET_VECTOR_ELT(staged, i, leaf->parts);
     }

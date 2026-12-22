@@ -18,7 +18,7 @@ typedef struct {
 // NA/NaN payloads and signed zeros, including at unaligned block boundaries.
 static void xdr_doubles(unsigned char *dst, const unsigned char *src, int n) {
 #ifdef WORDS_BIGENDIAN
-    memcpy(dst, src, n);
+    if (dst != src) memcpy(dst, src, n);
 #else
     for (int i = 0; i < n; i += 8) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -27,20 +27,46 @@ static void xdr_doubles(unsigned char *dst, const unsigned char *src, int n) {
         word = __builtin_bswap64(word);
         memcpy(dst + i, &word, 8);
 #else
-        for (int j = 0; j < 8; j++) dst[i + j] = src[i + 7 - j];
+        unsigned char word[8];
+        memcpy(word, src + i, 8);
+        for (int j = 0; j < 8; j++) dst[i + j] = word[7 - j];
 #endif
     }
 #endif
 }
 
+// Only newly staged storage may be written. Repeated blocks share the
+// preceding immutable copy and leave one spare buffer for the next block.
+static SEXP stage_part(Writer *s, Leaf *leaf, int at, int n) {
+    SEXP part = VECTOR_ELT(leaf->parts, at);
+    if (part != R_NilValue) return part;
+    part = VECTOR_ELT(s->holder, 2);
+    if (part == R_NilValue || LENGTH(part) != n) part = Rf_allocVector(RAWSXP, n);
+    SET_VECTOR_ELT(leaf->parts, at, part);
+    SET_VECTOR_ELT(s->holder, 2, R_NilValue);
+    return part;
+}
+
+static void share_part(Writer *s, Leaf *leaf, int at) {
+    if (!at) return;
+    SEXP part = VECTOR_ELT(leaf->parts, at);
+    SEXP prev = VECTOR_ELT(leaf->parts, at - 1);
+    if (LENGTH(prev) == LENGTH(part) && !memcmp(RAW(prev), RAW(part), LENGTH(part))) {
+        SET_VECTOR_ELT(s->holder, 2, part);
+        SET_VECTOR_ELT(leaf->parts, at, prev);
+    }
+}
+
+static void flush_prefix(Writer *s) {
+    s->emit(s->data, s->buffer[0], LARGE, R_NilValue);
+    s->emitted++;
+    s->pos -= LARGE;
+    memcpy(s->buffer[0], s->buffer[0] + LARGE, s->pos);
+}
+
 static void flush_block(Writer *s) {
     if (!s->pos) return;
-    if (!s->large && s->pos > LARGE) {
-        s->emit(s->data, s->buffer[0], LARGE, R_NilValue);
-        s->emitted++;
-        s->pos -= LARGE;
-        memcpy(s->buffer[0], s->buffer[0] + LARGE, s->pos);
-    }
+    if (!s->large && s->pos > LARGE) flush_prefix(s);
     if (s->large && s->reuse && s->reuse->capture) {
         Leaf *leaf = s->reuse->capture;
         R_xlen_t at = s->emitted - leaf->start;
@@ -48,21 +74,9 @@ static void flush_block(Writer *s) {
             Rf_error("Unexpected array block boundary");
         // Freeze exactly the bytes being published. Do not reread an R
         // object later, when a reference-based update may have changed it.
-        SEXP copy = VECTOR_ELT(s->holder, 2);
-        if (copy == R_NilValue || LENGTH(copy) != s->pos) {
-            copy = PROTECT(Rf_allocVector(RAWSXP, s->pos));
-            SET_VECTOR_ELT(s->holder, 2, copy);
-            UNPROTECT(1);
-        }
-        xdr_doubles(RAW(copy), s->buffer[1], s->pos);
-        SEXP prev = at ? VECTOR_ELT(leaf->parts, at - 1) : R_NilValue;
-        if (at && LENGTH(prev) == s->pos && !memcmp(RAW(prev), RAW(copy), s->pos)) {
-            // Keep a single scratch allocation for long runs of equal blocks.
-            SET_VECTOR_ELT(leaf->parts, at, prev);
-        } else {
-            SET_VECTOR_ELT(leaf->parts, at, copy);
-            SET_VECTOR_ELT(s->holder, 2, R_NilValue);
-        }
+        SEXP part = stage_part(s, leaf, (int)at, s->pos);
+        xdr_doubles(RAW(part), s->buffer[1], s->pos);
+        share_part(s, leaf, (int)at);
     }
     s->emit(s->data, s->buffer[s->large], s->pos, R_NilValue);
     s->emitted++;
@@ -70,7 +84,115 @@ static void flush_block(Writer *s) {
     R_CheckUserInterrupt();
 }
 
-static void emit_array(Writer *s, Leaf *leaf) {
+// Integer vectors currently arrive from R in sub-32 KiB XDR writes.
+// They share the metadata stream, whose boundaries can split a word.
+static void xdr_ints(unsigned char *dst, const unsigned char *src, int n) {
+#ifdef WORDS_BIGENDIAN
+    memcpy(dst, src, n);
+#else
+    for (int i = 0; i < n; i += 4) {
+#if defined(__GNUC__) || defined(__clang__)
+        uint32_t word;
+        memcpy(&word, src + i, 4);
+        word = __builtin_bswap32(word);
+        memcpy(dst + i, &word, 4);
+#else
+        for (int j = 0; j < 4; j++) dst[i + j] = src[i + 3 - j];
+#endif
+    }
+#endif
+}
+
+static void integer_layout(Writer *s, Leaf *leaf, int header) {
+    int pos = s->pos + header;
+    leaf->head = (LARGE - pos % LARGE) % LARGE;
+    leaf->start = s->emitted + (pos + leaf->head) / LARGE;
+    int rest = leaf->bytes - leaf->head;
+    leaf->tail = rest % LARGE;
+    leaf->body = rest - leaf->tail;
+}
+
+// Copy the exact bytes R emitted. Round each interior block out to whole
+// integers. Unaligned neighbors overlap by one word in the cache only.
+static void capture_integers(Writer *s, Leaf *leaf, const unsigned char *p, int n) {
+    int pos = leaf->seen;
+    if (n >= LARGE || n % 4 || n > leaf->bytes - pos) {
+        // A different serializer layout is valid v1, but cannot use this cache.
+        leaf->body = 0;
+        s->reuse->capture = NULL;
+        return;
+    }
+    leaf->seen += n;
+    if (pos < 0) {
+        int take = n < -pos ? n : -pos;
+        memcpy(leaf->header + (8 + pos), p, take);
+        pos += take;
+        p += take;
+        n -= take;
+    }
+    if (!n) return;
+    int base = leaf->head - leaf->head % 4;
+    int span = LARGE + (leaf->head % 4 ? 4 : 0);
+    int k = pos > base ? (pos - base - 1) / LARGE : 0;
+    for (; k < leaf->body / LARGE; k++) {
+        int start = base + k * LARGE;
+        if (start >= pos + n) break;
+        int lo = pos > start ? pos : start;
+        int hi = pos + n < start + span ? pos + n : start + span;
+        if (lo >= hi) continue;
+        SEXP part = stage_part(s, leaf, k, span);
+        xdr_ints(RAW(part) + (lo - start), p + (lo - pos), hi - lo);
+        if (hi == start + span) share_part(s, leaf, k);
+    }
+    if (leaf->seen == leaf->bytes) s->reuse->capture = NULL;
+}
+
+static void emit_integers(Writer *s, Leaf *leaf) {
+    SEXP parts = VECTOR_ELT(leaf->entry, 0);
+    SEXP keys = VECTOR_ELT(leaf->entry, 1);
+    int previous = leaf->head;
+    integer_layout(s, leaf, 0);
+    const unsigned char *src = (const unsigned char *)INTEGER_RO(leaf->value);
+    unsigned char *buf = s->buffer[0];
+    // Finish the preceding metadata block. Up to three extra XDR bytes
+    // fit in the marker slack and are never published here.
+    if (s->pos >= LARGE) flush_prefix(s);
+    if (leaf->head) {
+        xdr_ints(buf + s->pos, src, (leaf->head + 3) & ~3);
+        s->pos = LARGE;
+        flush_block(s);
+    }
+    int skip = leaf->head % 4;
+    int span = LARGE + (skip ? 4 : 0);
+    for (int k = 0; k < leaf->body / LARGE; k++) {
+        const unsigned char *now = src + (leaf->head - skip) + k * LARGE;
+        SEXP part = previous == leaf->head ? VECTOR_ELT(parts, k) : R_NilValue;
+        if (part != R_NilValue && !memcmp(RAW(part), now, span)) {
+            SET_VECTOR_ELT(leaf->parts, k, part);
+            s->emit(s->data, NULL, LARGE, STRING_ELT(keys, k));
+        } else {
+            // A different prefix shifts all v1 boundaries. Re-encode from
+            // the current values and learn the new layout in this pass.
+            part = k ? VECTOR_ELT(leaf->parts, k - 1) : R_NilValue;
+            if (!k || memcmp(RAW(part), now, span)) {
+                part = Rf_allocVector(RAWSXP, span);
+                memcpy(RAW(part), now, span);
+            }
+            SET_VECTOR_ELT(leaf->parts, k, part);
+            xdr_ints(buf, RAW(part), span);
+            s->emit(s->data, buf + skip, LARGE, R_NilValue);
+        }
+        s->emitted++;
+        R_CheckUserInterrupt();
+    }
+    if (leaf->tail) {
+        xdr_ints(buf, src + (leaf->head - skip) + leaf->body, leaf->tail + skip);
+        if (skip) memmove(buf, buf + skip, leaf->tail);
+        s->pos = leaf->tail;
+    }
+}
+
+static void emit_doubles(Writer *s, Leaf *leaf) {
     SEXP old = VECTOR_ELT(leaf->entry, 0);
     SEXP keys = VECTOR_ELT(leaf->entry, 1);
     leaf->start = s->emitted;
@@ -83,23 +205,13 @@ static void emit_array(Writer *s, Leaf *leaf) {
             SET_VECTOR_ELT(leaf->parts, k, part);
             s->emit(s->data, NULL, n, STRING_ELT(keys, k));
         } else {
-            SEXP copy = k ? VECTOR_ELT(leaf->parts, k - 1) : R_NilValue;
-            if (!k || LENGTH(copy) != n || memcmp(RAW(copy), now, n)) {
-                copy = PROTECT(Rf_allocVector(RAWSXP, n));
-                memcpy(RAW(copy), now, n);
-                SET_VECTOR_ELT(leaf->parts, k, copy);
-                UNPROTECT(1);
-            } else {
-                SET_VECTOR_ELT(leaf->parts, k, copy);
-            }
-            if (!s->buffer[1]) {
-                SEXP buf = PROTECT(Rf_allocVector(RAWSXP, BLOCK));
-                SET_VECTOR_ELT(s->holder, 1, buf);
-                s->buffer[1] = RAW(buf);
-                UNPROTECT(1);
-            }
-            xdr_doubles(s->buffer[1], RAW(copy), n);
-            s->emit(s->data, s->buffer[1], n, R_NilValue);
+            // Emit copies the bytes before returning. Convert that private
+            // buffer back in place so a sparse edit needs no second MiB.
+            SEXP copy = stage_part(s, leaf, k, n);
+            xdr_doubles(RAW(copy), now, n);
+            s->emit(s->data, RAW(copy), n, R_NilValue);
+            xdr_doubles(RAW(copy), RAW(copy), n);
+            share_part(s, leaf, k);
         }
         s->emitted++;
         R_CheckUserInterrupt();
@@ -122,13 +234,21 @@ static void put_bytes(R_outpstream_t out, void *src, int n) {
             if (s->pos < 16 || memcmp(end - 16, pair, 16))
                 Rf_error("Unexpected list header. Disable rdstore.reuse");
             s->pos -= 16;
+            if (TYPEOF(leaf->value) == INTSXP) {
+                integer_layout(s, leaf, 8);
+                leaf->seen = -8;
+            }
             r->capture = leaf;
         } else {
             if (memcmp(end - 8, leaf->header, 3) || memcmp(end - 5, pair + 11, 5))
                 Rf_error("Unexpected marker header. Disable rdstore.reuse");
             memcpy(end - 8, leaf->header, 8);
+            if (TYPEOF(leaf->value) == INTSXP) {
+                emit_integers(s, leaf);
+                return;
+            }
             flush_block(s);
-            emit_array(s, leaf);
+            emit_doubles(s, leaf);
             // Rebuild the unaligned suffix directly in the metadata buffer.
             // It may straddle two storage chunks in an experimental matrix.
             for (int pos = leaf->body; pos < leaf->bytes;) {
@@ -142,6 +262,8 @@ static void put_bytes(R_outpstream_t out, void *src, int n) {
         }
         return;
     }
+    if (r && r->capture && TYPEOF(r->capture->value) == INTSXP)
+        capture_integers(s, r->capture, p, n);
     // Version 1 aligns long vector runs independently of preceding metadata.
     int large = n >= LARGE;
     if (large != s->large) {

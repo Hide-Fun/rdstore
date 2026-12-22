@@ -31,16 +31,25 @@ are indexed in serialization order. Each read verifies blocks before use.
 
 With the native backend, set \code{options(rdstore.reuse = TRUE)} before
 the first save to cache array blocks in this session (default off).
-Eligible objects are ordinary unclassed double vectors and arrays of at
-least 1 MiB with no attributes except plain dimensions. The cache follows
-list elements up to 32 levels deep. Each occurrence counts toward a 64 MiB
+Eligible objects are ordinary unclassed integer or double vectors and arrays
+of at least 1 MiB with no attributes except plain dimensions and dimension
+names. The cache follows list elements and selected S4 slots up to 32
+levels deep. Each occurrence counts toward a 64 MiB
 payload budget in traversal order. Set \code{options(rdstore.reuse_mib = 256L)}
 to raise the limit (integer range 1 to 256 MiB).
 
+For \pkg{Matrix} objects of class \code{dgCMatrix}, \code{dgRMatrix} or
+\code{dgTMatrix}, each index, pointer and value vector is considered
+separately. For \code{SummarizedExperiment} and \code{RangedSummarizedExperiment}
+objects, reuse applies to eligible assays stored in \code{SimpleAssays}
+backed by a \pkg{S4Vectors} \code{SimpleList}. Other S4 objects, labels
+and metadata use ordinary serialization.
+
 The first save copies eligible data into private blocks. Later saves
 compare the current bytes with those copies before reusing a block, even
-after in-place changes. The entire array is scanned. Short tails sharing
-a block with metadata are encoded again. Views are always recomputed.
+after in-place changes. The entire array is scanned. Fragments sharing a
+block with metadata are encoded again. Integer blocks are re-encoded when
+their starting offset changes. Views are always recomputed.
 A full replacement can require space for both old and new copies.
 Only a successful save replaces the cache. A successful save with reuse
 disabled or the R backend clears it. Reuse does not change the store format
