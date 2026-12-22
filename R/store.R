@@ -39,8 +39,18 @@ rd_save <- function(x, store, id, views = list()) {
     encode <- function(object) {
         ids <- character(64L)
         i <- 0L
+        # Metadata and vector blocks often alternate. Keep just one of each.
+        recent <- list(NULL, NULL)
+        hashes <- character(2L)
         emit <- function(b) {
-            h <- key(b)
+            slot <- 1L + (length(b) >= 32768L)
+            if (identical(recent[[slot]], b)) {
+                h <- hashes[[slot]]
+            } else {
+                h <- key(b)
+                recent[[slot]] <<- b
+                hashes[[slot]] <<- h
+            }
             i <<- i + 1L
             if (i > length(ids)) length(ids) <<- 2L * length(ids)
             ids[i] <<- h
@@ -87,14 +97,22 @@ rd_read <- function(store, id, view = NULL) {
     }
     stopifnot(length(ids) > 0L, all(grepl("^[0-9a-f]{64}$", ids)))
     i <- 0L
+    # Only retain verified bytes for this read, never across snapshots.
+    recent <- list(NULL, NULL)
+    hashes <- character(2L)
     fetch <- function() {
         i <<- i + 1L
         h <- ids[[i]]
+        if (h == hashes[[1L]]) return(recent[[1L]])
+        if (h == hashes[[2L]]) return(recent[[2L]])
         path <- file.path(store, "blocks", h)
         n <- file.size(path)
         if (is.na(n) || n > 2^21) stop("Missing or oversized block ", h)
         b <- memDecompress(readBin(path, "raw", n), "zstd")
         if (!identical(key(b), h)) stop("Corrupt block ", h)
+        slot <- 1L + (length(b) >= 32768L)
+        recent[[slot]] <<- b
+        hashes[[slot]] <<- h
         b
     }
     x <- .Call(stream_read, fetch)

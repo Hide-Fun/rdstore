@@ -37,3 +37,30 @@ local({
               identical(environment(terms(restored)), environment(terms(restored$model))))
     unlink(path, recursive = TRUE)
 })
+
+# Alternating metadata and vector runs, including a changed tail and full blocks.
+local({
+  path <- tempfile()
+  x <- rep(list(rep(0, 5000)), 80)
+  x[[40]][5000] <- 1
+  x$large <- rep(0, 3 * 2^17)
+  x$large[2^17 + 1] <- 1
+  first <- rd_save(x, path, "first")
+  second <- rd_save(x, path, "second")
+  size <- length(serialize(x, NULL, version = 3))
+  stopifnot(
+    first$reused_raw_bytes > 0,
+    second$new_blocks == 0,
+    second$reused_raw_bytes == size,
+    identical(rd_read(path, "first"), x),
+    identical(rd_read(path, "second"), x)
+  )
+
+  # A previous read must never mask corruption of a shared block.
+  ids <- readRDS(file.path(path, "snapshots", "first.rds"))$full
+  shared <- ids[duplicated(ids)][1]
+  writeBin(memCompress(as.raw(0), "zstd"), file.path(path, "blocks", shared))
+  err <- tryCatch(rd_read(path, "first"), error = conditionMessage)
+  stopifnot(identical(err, paste0("Corrupt block ", shared)))
+  unlink(path, recursive = TRUE)
+})
