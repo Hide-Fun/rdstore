@@ -118,6 +118,56 @@ Use `inst/compare-reuse.R` for coefficient updates and
 `inst/compare-nested.R` for edits to four nested matrices. Pass
 `4 5 replace` to the latter for five pairs replacing a whole 4 MiB matrix.
 
+### Synthetic RNA-seq counts
+
+Run `Rscript --vanilla inst/compare-counts.R 7 both` to compare the off and
+on settings. Use `7 on` with each installed version to compare releases or
+`3 rds` for Zstandard-compressed RDS files. The script requires Matrix,
+S4Vectors and SummarizedExperiment. These packages are optional for rdstore.
+
+The dense input contains 16,000 genes and 256 samples with integer counts.
+The sparse input has 16,000 rows, 4,096 columns and 2% nonzero entries.
+The experiment wraps that sparse matrix in a single assay. The edit changes
+one dense count, one stored sparse value or one sample's batch label.
+Editing and data generation are outside the timed intervals.
+
+Median elapsed milliseconds on Apple Silicon, R 4.6.0, Zstandard 1.5.7
+and four workers. Each cell compares `0ebc227` with this implementation.
+Both versions used `rdstore.reuse = TRUE` in separate R processes over
+seven pairs with alternating order. Each trial started with an empty
+store and an empty cache. OS cache state was uncontrolled.
+
+| Input | First save | Full read | Unchanged save | Save after edit |
+| --- | ---: | ---: | ---: | ---: |
+| Integer matrix | 142.26 → 135.87 | 18.38 → 17.95 | 15.47 → 5.59 | 15.15 → 5.38 |
+| dgCMatrix | 61.72 → 61.02 | 15.70 → 15.73 | 13.29 → 4.10 | 14.09 → 6.93 |
+| SummarizedExperiment | 61.96 → 58.49 | 16.81 → 16.86 | 14.21 → 4.83 | 14.52 → 4.68 |
+
+The repeat saves account for the consistent gains. First-save differences
+varied in both directions. Each edit added one block. Both versions
+produced byte-identical indexes and compressed blocks for all three
+snapshots. The RDS comparison uses three separate files per trial and
+three trials. File lengths exclude filesystem overhead.
+
+| Input | rdstore bytes | RDS bytes | RDS save after edit (ms) |
+| --- | ---: | ---: | ---: |
+| Integer matrix | 4,117,058 | 10,725,271 | 257.49 |
+| dgCMatrix | 4,172,071 | 9,506,333 | 258.49 |
+| SummarizedExperiment | 4,085,309 | 9,551,707 | 257.01 |
+
+A separate memory comparison used four pairs of processes. The cache
+retained private data after a successful save. Additional R heap use during
+an unchanged save fell, while sampled process memory increased. The last
+column includes native buffers, loaded packages and all test inputs. It
+reports the median of each process's highest RSS sample during the three
+saves of that input. Sampling can miss short peaks.
+
+| Input | Cache held (MiB) | Extra R heap on unchanged save (MiB) | Sampled peak RSS (MiB) |
+| --- | ---: | ---: | ---: |
+| Integer matrix | 15.71 | 0.254 → 0.179 | 753.4 → 760.7 |
+| dgCMatrix | 15.01 | 1.168 → 0.144 | 764.6 → 777.6 |
+| SummarizedExperiment | 15.01 | 1.171 → 0.149 | 760.3 → 770.6 |
+
 ## Storage and integrity
 
 The full object and each view use R's XDR serialization version 3. Runs of
