@@ -3,6 +3,10 @@
 Store immutable snapshots of R objects in a local directory. Unchanged
 blocks are shared across snapshots. A named view can be read independently.
 
+**Experimental software.** Use trusted local stores and keep an independent
+backup. Multiple snapshots can depend on a single block. Read the
+[storage and integrity notes](#storage-and-integrity) before saving research data.
+
 ```r
 library(rdstore)
 fit <- lm(mpg ~ wt + cyl, data = mtcars)
@@ -153,3 +157,9 @@ can differ.
 Run `Rscript --vanilla tests/roundtrip.R` to check cross-backend reuse,
 snapshot and view restoration, shared and cyclic references, and rejection
 of missing, damaged or excessive data.
+
+## License
+
+rdstore is distributed under the [MIT License](LICENSE.md).
+The bundled [BLAKE3 sources](src/blake3/README.md) retain their
+[CC0 1.0 dedication](src/blake3/LICENSE_CC0).

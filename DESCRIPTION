@@ -2,10 +2,11 @@ Package: rdstore
 Type: Package
 Title: Deduplicated Snapshots of R Objects with Indexed Views
 Version: 0.1.0
-Authors@R: person("rdstore", "Contributors", role=c("aut","cre"), email="maintainer@example.invalid")
+Authors@R: person("Hidehito", "Okada", role = c("aut", "cre", "cph"),
+    email = "hidefungi@gmail.com")
 Description: Stores streamed R serialization blocks and separately readable
     views in a local content-addressed directory.
-License: file LICENSE
+License: MIT + file LICENSE
 Depends: R (>= 4.5.0)
 Imports: digest (>= 0.6.37)
 Suggests: data.table
