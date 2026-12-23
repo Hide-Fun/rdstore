@@ -113,6 +113,13 @@ BLAKE3 and Zstandard libraries and exclusive file publication primitive.
 Only the R process calls the R C API. The helper joins its threads at
 the end of each stream. R discards incomplete sessions on interruption.
 
+For a final write of up to 64 KiB with no outstanding blocks, the helper
+checks for a reusable prefix and can process the last block directly in
+shared memory. It can still start threads when multiple blocks may need
+writing. Native builds read uncompressed XDR indexes up to 8 KiB into
+memory for R to decode. Larger and compressed indexes use `readRDS()`.
+Each read reopens the index and verifies the requested blocks.
+
 ## Block boundaries after insertions and deletions
 
 New stores use **content-defined chunking** by default. After a string
@@ -362,8 +369,9 @@ scans the entire object. Insertions and widespread changes can limit reuse.
 
 ### Cost of isolating the Rust runtime
 
-Median milliseconds for Rust **in R (`fca17fa`) → in the helper**, measured
-on Apple Silicon with macOS, R 4.6.0, rustc 1.93.0, Zstandard 1.5.7 and
+Median milliseconds for Rust **in R (`fca17fa`) → in the first helper
+(`50adb04`)**, measured on Apple Silicon with macOS, R 4.6.0,
+rustc 1.93.0, Zstandard 1.5.7 and
 four workers. We alternated which version ran first in each pair of
 fresh R sessions. Timing the first call separately, including automatic
 backend selection and process startup, saving `mtcars` took 1.395 → 3.554 ms
@@ -558,23 +566,33 @@ time was within 2% of C. Rust shortened 4 and 16 MiB integer reads by
 
 ### Small objects
 
-Run `Rscript --vanilla inst/compare-small.R 51` to compare the defaults
-with no views. Each trial changes one value, saves the same input to a
-new RDS file, a new store and an existing store, then measures a second
-save to the existing store under a new ID. The script alternates the order
-of the three destinations. It checks restoration and block counts outside
-the timed intervals.
+Run `Rscript --vanilla inst/compare-small.R 51` for the installed version.
+Each trial changes one value and saves it to an RDS file, a new store and
+an existing store. It saves the same value again to the existing store
+under a new ID, then reads the RDS file and the edited snapshot.
+The script varies the order of writes and reads and checks restored
+values and new block counts outside the timers.
 
-Median milliseconds over 51 trials on Apple Silicon, macOS, R 4.6.0 and
-Zstandard 1.5.7. The rdstore columns show `121604b` → the small-object
-optimization, measured in separate processes. The `saveRDS()` column
-comes from the latter process. The OS file cache was uncontrolled.
+The table shows median milliseconds for **the first isolated Rust backend
+(`50adb04`) → the optimized backend (`287ded7`)**. Each input ran eight times in each
+of 12 pairs of fresh R sessions (96 trials per version) after startup.
+The versions alternated which ran first. Both used four workers,
+content-defined boundaries, no views and no session cache. RDS times use
+the defaults in the optimized version's sessions. The machine ran macOS
+on Apple Silicon, R 4.6.0, rustc 1.93.0 and Zstandard 1.5.7.
+The OS file cache was uncontrolled.
 
-| Input | Default `saveRDS()` | New store | Existing, one change | Existing, unchanged |
-| --- | ---: | ---: | ---: | ---: |
-| One integer | 0.120 | 2.448 → 0.765 | 1.709 → 0.481 | 1.181 → 0.293 |
-| `mtcars` | 0.226 | 2.396 → 0.718 | 1.668 → 0.444 | 1.161 → 0.254 |
-| 2,048 random doubles | 0.472 | 2.547 → 0.888 | 1.840 → 0.617 | 1.173 → 0.273 |
+| Input | `saveRDS()` | New store | One edit | Unchanged | `readRDS()` | `rd_read()` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One integer | 0.120 | 0.786 → 0.752 | 0.499 → 0.467 | 0.318 → 0.275 | 0.059 | 0.209 → 0.110 |
+| `mtcars` | 0.264 | 0.825 → 0.791 | 0.534 → 0.485 | 0.333 → 0.287 | 0.095 | 0.231 → 0.130 |
+| Random doubles, 16 KiB | 0.421 | 0.862 → 0.818 | 0.564 → 0.531 | 0.337 → 0.301 | 0.117 | 0.257 → 0.151 |
+| Random doubles, 32 KiB | 0.829 | 1.005 → 0.952 | 0.692 → 0.582 | 0.436 → 0.326 | 0.168 | 0.321 → 0.212 |
+
+Reads were faster in all 12 session pairs for every input. New-store
+saves varied more, improving in 7 to 9 pairs depending on the input.
+The first operation still starts the helper. With `mtcars`, first saves
+took 3.543 → 3.479 ms and first reads 3.110 → 3.012 ms (six pairs each).
 
 An unchanged save adds only the index. A change here adds one block and
 the index. A new store also needs directories and a policy marker. These
