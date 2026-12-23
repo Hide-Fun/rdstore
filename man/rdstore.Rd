@@ -45,17 +45,21 @@ or 2 through 8 to limit the number of background workers per operation
 accesses R objects. Workers may complete out of order, but stored blocks
 are indexed in serialization order. Each read verifies blocks before use.
 
-The default \code{options(rdstore.reader = "auto")} uses C for native
-reads and R otherwise. The optional experimental Rust reader can be
-built on POSIX systems with the native dependencies and rustc 1.77 or
-later using \code{R CMD INSTALL --configure-args=--enable-rust .}.
+The default \code{options(rdstore.reader = "auto")} prefers Rust,
+then C, then R. Setting \code{rdstore.threads = 0L} selects R in
+automatic mode. On POSIX systems with the native dependencies, a
+normal installation builds the Rust reader if rustc 1.77 or later is
+available on \env{PATH} and can compile it. Use
+\code{R CMD INSTALL --configure-args=--enable-rust .} to require Rust
+or \code{R CMD INSTALL --configure-args=--disable-rust .} to omit it.
 Set \code{options(rdstore.reader = "rust")} or
 \code{options(rdstore.reader = "c")} to require a specific reader.
 Both explicit settings require a positive worker count and raise an
-error if the selected reader is unavailable. The setting applies only
-to \code{rd_read()}, including named views. Both readers use the same
-v1 files. Rust-enabled builds can report a compiled-code warning for
-the Rust runtime's reference to \code{abort}.
+error if the selected reader is unavailable. Read errors propagate
+without retrying another reader. This setting applies only to
+\code{rd_read()}, including named views. Saving still uses C or R.
+All readers use the same v1 files. Rust-enabled builds can report a
+compiled-code warning for the Rust runtime's reference to \code{abort}.
 
 With the native backend, set \code{options(rdstore.reuse = TRUE)} before
 the first save to cache array blocks in this session (default off).

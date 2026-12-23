@@ -2,7 +2,7 @@ library(rdstore)
 
 test_readers <- function() {
   old <- options(
-    rdstore.reader = "auto", rdstore.threads = 4L, rdstore.chunking = "fixed"
+    rdstore.reader = NULL, rdstore.threads = 4L, rdstore.chunking = "fixed"
   )
   path <- tempfile("readers-\u83cc-")
   on.exit({
@@ -15,7 +15,23 @@ test_readers <- function() {
       NULL
     }, error = conditionMessage)
   }
+  backend <- getFromNamespace("reader_backend", "rdstore")
+  native <- .Call(getFromNamespace("native_available", "rdstore"))
+  has_rust <- .Call(getFromNamespace("rust_available", "rdstore"))
+  expected <- if (has_rust) "rust" else if (native) "c" else "r"
+  stopifnot(identical(backend(), expected))
   rd_save(NULL, path, "null")
+  rd_save(mtcars, path, "cars", list(rows = nrow))
+  stopifnot(
+    identical(rd_read(path, "cars"), mtcars),
+    identical(rd_read(path, "cars", "rows"), nrow(mtcars))
+  )
+  options(rdstore.reader = "auto", rdstore.threads = 1L)
+  stopifnot(identical(backend(), expected))
+  if (native) {
+    options(rdstore.reader = "c")
+    stopifnot(identical(backend(), "c"), identical(rd_read(path, "cars"), mtcars))
+  }
   for (bad in list(NA_character_, "", "other", c("c", "rust"), 1L)) {
     options(rdstore.reader = bad)
     stopifnot(!is.null(read_error("null")))
@@ -25,9 +41,9 @@ test_readers <- function() {
     stopifnot(!is.null(read_error("null")))
   }
   options(rdstore.reader = "auto")
-  stopifnot(is.null(rd_read(path, "null")))
+  stopifnot(identical(backend(), "r"), is.null(rd_read(path, "null")))
   options(rdstore.reader = "rust", rdstore.threads = 4L)
-  if (!.Call(getFromNamespace("rust_available", "rdstore"))) {
+  if (!has_rust) {
     stopifnot(!is.null(read_error("null")))
     return(invisible(NULL))
   }

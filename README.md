@@ -44,29 +44,34 @@ their compression contexts and buffers. The calling thread handles all R
 objects, view functions, serialization and index ordering. Consider one
 worker when running many R processes concurrently.
 
-### Experimental Rust reader
+### Choosing the reader
 
-The C reader remains the default on native builds. To include the Rust
-reader, install from source on a POSIX system with the native dependencies
-above and `rustc` 1.77 or later on `PATH`. The build uses the Rust standard
-library directly and downloads no crates.
+`R CMD INSTALL .` builds the **Rust reader by default** on native builds
+with a compatible `rustc` 1.77 or later on `PATH`. It uses the Rust standard
+library directly and downloads no crates. If the compiler is missing,
+too old, targets a different architecture or cannot compile the reader,
+installation keeps the C reader. Without the native dependencies, the
+package uses R. The installation log reports the default reader.
+To require Rust or leave it out, use one of these commands.
 
 ```sh
-R CMD INSTALL --configure-args=--enable-rust .
+R CMD INSTALL --configure-args=--enable-rust .   # Fail if Rust is unavailable
+R CMD INSTALL --configure-args=--disable-rust .  # Skip Rust
 ```
 
 ```r
-options(rdstore.reader = "rust", rdstore.threads = 4L)
+options(rdstore.reader = "c")  # Use C even when Rust is installed
 restored <- rd_read(store, "first")
-beta <- rd_read(store, "first", "beta")
 options(rdstore.reader = "auto")
+beta <- rd_read(store, "first", "beta")
 ```
 
-`"auto"` uses C when available and R otherwise, including when
-`rdstore.threads = 0L`. Explicit `"c"` and `"rust"` selections require
-the corresponding native reader and a positive worker count. An
-unavailable selection raises an error. This option affects only
-`rd_read()`. Both readers use the same v1 snapshots and named views.
+The default `"auto"` uses the first available reader in the order Rust,
+C, R. Setting `rdstore.threads = 0L` selects R in automatic mode.
+Explicit `"c"` and `"rust"` selections require the corresponding native
+reader and a positive worker count. Read errors are reported directly.
+This option affects only `rd_read()`, including named views. Saving still
+uses C or R. Existing v1 stores need no migration.
 
 Rust handles read-ahead, file reads, decoding and verification. Its workers
 own their buffers and share the same Zstandard and BLAKE3 implementations
@@ -78,7 +83,8 @@ errors and interrupts. No decoded data is cached between calls.
 `R CMD check --no-manual` reports a compiled-code warning for a reference
 to `abort` in the Rust runtime linked into `librdstore_reader.a`.
 The adapter handles unwinding panics and reports worker failures to R.
-It cannot recover from a runtime abort. The default build omits Rust.
+It cannot recover from a runtime abort. Use `--disable-rust` at installation
+to omit the Rust runtime.
 
 ## Block boundaries after insertions and deletions
 
@@ -288,9 +294,10 @@ Run `Rscript --vanilla tests/rds.R` after installation. The test compares
 the decompressed blocks in order with the bytes written by `saveRDS()` to
 a binary connection. It also compares full and view reads with `readRDS()`,
 including shared references, cycles, closures and delayed bindings.
-It covers the R backend and, when available, native processing with one
-and four workers and two successive saves with reuse enabled. Cases for
-data.table, Matrix and SummarizedExperiment run when installed.
+It covers the R backend and each installed native reader, including
+snapshots written by the R backend. Native cases use one and four workers
+and two successive saves with reuse enabled. Cases for data.table, Matrix
+and SummarizedExperiment run when installed.
 
 ## Storage and integrity
 
@@ -303,12 +310,12 @@ On macOS the writer uses an exclusive rename where supported. Otherwise
 it publishes completed files with hard links. Both paths preserve the
 same v1 files and block sharing, even for one-block snapshots.
 
-Native workers can process two blocks of up to 64 KiB per request.
-Each block still has its own hash, Zstandard frame and file. Parallel reads
-of at least 64 blocks sample the first eight. If all eight are small,
-read-ahead skips IDs repeated within the previous three positions and
-reuses their verified bytes. A larger frame switches the rest of the
-stream back to single-block requests.
+Each block has its own hash, Zstandard frame and file. For parallel reads
+of at least 64 blocks, both native readers check the first eight. If each
+is at most 64 KiB, Rust allows up to two outstanding requests per worker
+and shares repeated IDs within the read window. C can pair two blocks per
+request and skips IDs repeated within the previous three positions.
+A larger block returns both readers to one block at a time per worker.
 
 Use pure view functions. Large views may increase storage and peak memory.
 Reading an item outside the saved views requires a full restore. Environment
@@ -326,8 +333,8 @@ scans the entire object. Insertions and widespread changes can limit reuse.
 
 ### C and Rust reads
 
-Run `Rscript --vanilla inst/compare-readers.R 4` after installing with
-`--enable-rust`. The argument sets the same worker limit for both readers.
+Run `Rscript --vanilla inst/compare-readers.R 4` with a Rust-enabled build.
+The argument sets the same worker limit for both readers.
 Each input is saved once to a new content-defined store. The script warms
 each reader twice, alternates their order in each pair and verifies each
 restored object outside the timer. Timings cover the entire `rd_read()`

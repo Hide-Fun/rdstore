@@ -2,12 +2,13 @@
 # Use the R backend if the system library is missing or targets a different
 # architecture from the compiler used by R.
 set -eu
-rust=no
+rust=auto
 for arg in "$@"; do
     case "$arg" in
         --enable-rust|--enable-rust=yes) rust=yes ;;
         --disable-rust|--enable-rust=no) rust=no ;;
-        --enable-rust=*) echo "rdstore: --enable-rust expects yes or no" >&2; exit 1 ;;
+        --enable-rust=auto) rust=auto ;;
+        --enable-rust=*) echo "rdstore: --enable-rust expects auto, yes or no" >&2; exit 1 ;;
     esac
 done
 cppflags=
@@ -17,7 +18,7 @@ if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists 'libzstd >= 1.4'
     includes=$(pkg-config --cflags libzstd)
     link=$(pkg-config --libs libzstd)
     probe=$(mktemp ./conftest.XXXXXX)
-    trap 'rm -f "$probe"' 0
+    trap 'rm -f "$probe" "$probe.o"' 0
     if $cc -pthread $includes -x c - -o "$probe" $link <<'END'
 #include <zstd.h>
 int main(void) { return ZSTD_versionNumber() == 0; }
@@ -32,16 +33,48 @@ if test -n "$libs"; then
 else
     echo "rdstore: using digest and R's Zstandard"
 fi
-if test "$rust" = yes; then
-    if test -z "$libs" || ! command -v rustc >/dev/null 2>&1; then
-        echo "rdstore: --enable-rust needs the native backend and rustc" >&2
-        exit 1
-    fi
-    # Build offline. Keep Rust runtime symbols private to this shared library.
-    echo "rdstore: building the experimental reader with $(rustc --version)"
+
+rust_target_matches() {
+    # R and rustc can target different architectures on the same machine.
+    # Link a small Rust object with R's compiler without running the result.
+    rustc --edition=2021 --crate-type=lib --emit=obj -o "$probe.o" - <<'END' || return 1
+#[no_mangle]
+pub extern "C" fn main() -> i32 { 0 }
+END
+    $cc "$probe.o" -o "$probe"
+}
+
+build_rust_reader() {
+    # Build offline, using the same source in auto and required builds.
+    echo "rdstore: building the Rust reader with $version"
     rustc --edition=2021 --crate-name rdstore_reader --crate-type=staticlib \
         -C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=unwind -C relocation-model=pic \
         --print native-static-libs="$probe" src/rust/lib.rs -o src/librdstore_reader.a
+}
+
+if test "$rust" != no; then
+    reason=
+    if test -z "$libs"; then
+        reason="native dependencies unavailable"
+    elif ! command -v rustc >/dev/null 2>&1 || ! version=$(rustc --version); then
+        reason="rustc unavailable"
+    elif ! printf '%s\n' "$version" | awk -F '[ .]' '
+        $1 == "rustc" && ($2 > 1 || ($2 == 1 && $3 >= 77)) { supported = 1 }
+        END { exit !supported }'; then
+        reason="rustc 1.77 or later required (found $version)"
+    elif ! rust_target_matches; then
+        reason="R's C compiler could not link a Rust object"
+    elif ! build_rust_reader; then
+        reason="rustc could not build the reader"
+    fi
+    if test -n "$reason"; then
+        echo "rdstore: Rust reader unavailable ($reason)" >&2
+        if test "$rust" = yes; then exit 1; fi
+        rust=no
+    fi
+fi
+if test "$rust" != no; then
+    # Keep Rust runtime symbols private to this shared library.
     system_libs=$(sed 's/^native-static-libs: *//' "$probe")
     case "$(uname -s)" in
         Darwin)
@@ -60,6 +93,11 @@ if test "$rust" = yes; then
     esac
     cppflags="$cppflags -DRDSTORE_RUST"
     libs="librdstore_reader.a $libs $system_libs $exports"
+    echo "rdstore: default reader is Rust"
+elif test -n "$libs"; then
+    echo "rdstore: default reader is C"
+else
+    echo "rdstore: default reader is R"
 fi
 cat > src/Makevars <<END
 PKG_CPPFLAGS = $cppflags

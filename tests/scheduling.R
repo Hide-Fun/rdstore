@@ -4,7 +4,8 @@ library(rdstore)
 # singleton, and transitions to large frames in either half of a request.
 test_scheduling <- function() {
   old <- options(rdstore.threads = 0L, rdstore.reuse = FALSE, rdstore.reader = "auto")
-  rust <- .Call(getFromNamespace("rust_available", "rdstore"))
+  readers <- "auto"
+  if (.Call(getFromNamespace("rust_available", "rdstore"))) readers <- c("auto", "c")
   root <- tempfile()
   on.exit({
     options(old)
@@ -35,15 +36,12 @@ test_scheduling <- function() {
     ref <- rd_save(value, original, id, views)
     ids <- read_index(original, id)
     for (n in c(1L, 2L, 4L, 8L)) {
-      options(rdstore.threads = n)
-      stopifnot(identical(rd_read(original, id), value))
-      if (rust) {
-        options(rdstore.reader = "rust")
+      for (reader in readers) {
+        options(rdstore.threads = n, rdstore.reader = reader)
         stopifnot(identical(rd_read(original, id), value))
-        options(rdstore.reader = "auto")
       }
     }
-    options(rdstore.threads = 4L)
+    options(rdstore.threads = 4L, rdstore.reader = "auto")
     result <- rd_save(value, candidate, id, views)
     again <- rd_save(value, candidate, paste0(id, "-again"), views)
     total <- total + result$added_bytes + again$added_bytes
@@ -70,11 +68,15 @@ test_scheduling <- function() {
   stopifnot(length(ids) >= 64L)
   bad <- ids[[12]]
   writeBin(memCompress(as.raw(1L), "zstd"), file.path(candidate, "blocks", bad))
-  err <- tryCatch(rd_read(candidate, "many"), error = conditionMessage)
-  stopifnot(
-    identical(err, paste("Corrupt block", bad)),
-    identical(rd_read(candidate, "many", "first"), x[[1]])
-  )
+  for (reader in readers) {
+    options(rdstore.reader = reader)
+    err <- tryCatch(rd_read(candidate, "many"), error = conditionMessage)
+    stopifnot(
+      identical(err, paste("Corrupt block", bad)),
+      identical(rd_read(candidate, "many", "first"), x[[1]])
+    )
+  }
+  options(rdstore.reader = "auto")
 
   # Block the second destination of a write request. No index may be
   # published on failure. A fresh save can reuse already published blocks.

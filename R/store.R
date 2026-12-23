@@ -149,6 +149,22 @@ rd_info <- function(store, id) {
     list(full_bytes = sizes(idx$full), view_bytes = vapply(idx$views, sizes, numeric(1)))
 }
 
+reader_backend <- function(threads = codec_threads()) {
+  reader <- getOption("rdstore.reader", "auto")
+  if (!is.character(reader) || length(reader) != 1L ||
+      !reader %in% c("auto", "c", "rust")) {
+    stop("rdstore.reader must be 'auto', 'c' or 'rust'")
+  }
+  if (reader == "auto") {
+    if (threads == 0L) return("r")
+    return(if (.Call(rust_available)) "rust" else "c")
+  }
+  if (threads == 0L) {
+    stop("An explicit native reader requires a native build and rdstore.threads > 0")
+  }
+  reader
+}
+
 rd_read <- function(store, id, view = NULL) {
     idx <- index(store, id)
     ids <- idx$full
@@ -158,15 +174,8 @@ rd_read <- function(store, id, view = NULL) {
     }
     stopifnot(length(ids) > 0L, all(grepl("^[0-9a-f]{64}$", ids)))
     threads <- codec_threads()
-    reader <- getOption("rdstore.reader", "auto")
-    if (!is.character(reader) || length(reader) != 1L ||
-        !reader %in% c("auto", "c", "rust")) {
-        stop("rdstore.reader must be 'auto', 'c' or 'rust'")
-    }
-    if (reader != "auto" && !threads) {
-        stop("An explicit native reader requires a native build and rdstore.threads > 0")
-    }
-    if (threads > 0L) {
+    reader <- reader_backend(threads)
+    if (reader != "r") {
         blocks <- path.expand(file.path(store, "blocks"))
         if (reader == "rust") return(.Call(rust_read, blocks, ids, threads))
         return(.Call(stream_read, blocks, ids, threads))

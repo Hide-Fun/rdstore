@@ -65,6 +65,10 @@ check_rds <- function(path, id, x, modes, inspect = identity) {
   bytes <- rds_bytes(x)
   # Keep the result in a list so a missing argument can be compared too.
   expected <- list(inspect(read_reference(bytes)))
+  # Test the installed native readers independently of the default.
+  native <- character()
+  if (.Call(getFromNamespace("native_available", "rdstore"))) native <- "c"
+  if (.Call(getFromNamespace("rust_available", "rdstore"))) native <- c(native, "rust")
   for (mode in names(modes)) {
     options(
       rdstore.threads = modes[[mode]],
@@ -73,6 +77,7 @@ check_rds <- function(path, id, x, modes, inspect = identity) {
     key <- paste(id, mode, sep = "-")
     rd_save(x, path, key, list(copy = identity))
     index <- readRDS(file.path(path, "snapshots", paste0(key, ".rds")))
+    readers <- if (modes[[mode]] == 0L) c("auto", native) else native
     for (view in list(NULL, "copy")) {
       full <- is.null(view)
       label <- paste(key, if (full) "full" else "view")
@@ -80,14 +85,10 @@ check_rds <- function(path, id, x, modes, inspect = identity) {
       if (!identical(bytes, snapshot_bytes(path, ids))) {
         stop("saveRDS stream mismatch for ", label)
       }
-      readers <- "auto"
-      if (.Call(getFromNamespace("rust_available", "rdstore"))) {
-        readers <- c(readers, "rust")
-      }
       for (reader in readers) {
         threads <- modes[[mode]]
-        # Include snapshots written by the R codec in the Rust checks.
-        if (reader == "rust" && threads == 0L) threads <- 4L
+        # Both native readers must accept snapshots written by the R codec.
+        if (reader != "auto" && threads == 0L) threads <- 4L
         options(rdstore.reader = reader, rdstore.threads = threads)
         actual <- list(inspect(rd_read(path, key, view)))
         if (!identical(
