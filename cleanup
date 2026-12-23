@@ -1,2 +1,2 @@
 #!/bin/sh
-rm -f src/Makevars src/librdstore_backend.a
+rm -f src/Makevars src/librdstore_backend.a src/rdstore-worker

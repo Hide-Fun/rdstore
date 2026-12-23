@@ -562,7 +562,7 @@ static SEXP native_available(void) {
 
 static SEXP rust_available(void) {
 #ifdef RDSTORE_RUST
-    return Rf_ScalarLogical(TRUE);
+    return Rf_ScalarLogical(rd_rust_ready());
 #else
     return Rf_ScalarLogical(FALSE);
 #endif
@@ -574,6 +574,7 @@ static const R_CallMethodDef calls[] = {
     {"rust_write", (DL_FUNC)&rust_write, 5},
     {"stream_read", (DL_FUNC)&stream_read, 3},
     {"rust_read", (DL_FUNC)&rust_read, 3},
+    {"rust_setup", (DL_FUNC)&rust_setup, 2},
     {"rust_available", (DL_FUNC)&rust_available, 0},
     {"native_available", (DL_FUNC)&native_available, 0},
     {NULL, NULL, 0}

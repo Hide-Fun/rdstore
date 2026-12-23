@@ -3,10 +3,6 @@ use crate::Result;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
-extern "C" {
-    fn rd_worker_mask_interrupts() -> std::ffi::c_int;
-}
-
 pub const DEPTH: usize = 2;
 
 pub struct Worker<T, U> {
@@ -22,10 +18,7 @@ impl<T: Send + 'static, U: Send + 'static> Worker<T, U> {
         let (done, receive) = sync_channel(DEPTH);
         let handle = thread::Builder::new()
             .spawn(move || {
-                // R handles interrupts on its calling thread.
-                if unsafe { rd_worker_mask_interrupts() } != 0 {
-                    return;
-                }
+                // All worker threads inherit the helper's blocked SIGINT.
                 let mut run = init();
                 while let Ok(request) = jobs.recv() {
                     if done.send(run(request)).is_err() {

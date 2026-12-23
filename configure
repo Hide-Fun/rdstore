@@ -3,6 +3,7 @@
 # architecture from the compiler used by R.
 set -eu
 rust=auto
+rm -f src/rdstore-worker
 for arg in "$@"; do
     case "$arg" in
         --enable-rust|--enable-rust=yes) rust=yes ;;
@@ -18,7 +19,7 @@ if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists 'libzstd >= 1.4'
     includes=$(pkg-config --cflags libzstd)
     link=$(pkg-config --libs libzstd)
     probe=$(mktemp ./conftest.XXXXXX)
-    trap 'rm -f "$probe" "$probe.o"' 0
+    trap 'rm -f "$probe" "$probe.o" "$probe.hash.o" "$probe.publish.o" "$probe.posix.o" "$probe.worker"' 0
     if $cc -pthread $includes -x c - -o "$probe" $link <<'END'
 #include <zstd.h>
 int main(void) { return ZSTD_versionNumber() == 0; }
@@ -45,11 +46,21 @@ END
 }
 
 build_rust_backend() {
-    # Build offline, using the same source in auto and required builds.
-    echo "rdstore: building the Rust reader and writer with $version"
-    rustc --edition=2021 --crate-name rdstore_backend --crate-type=staticlib \
-        -C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=unwind -C relocation-model=pic \
-        --print native-static-libs="$probe" src/rust/lib.rs -o src/librdstore_backend.a
+    # Keep the Rust runtime in an executable with no dependency on libR.
+    echo "rdstore: building the Rust worker with $version"
+    flags=$("${R_HOME}/bin/R" CMD config CFLAGS) || return 1
+    for unit in hash publish rust/posix; do
+        obj="$probe.${unit##*/}.o"
+        $cc $flags -pthread -DRDSTORE_NATIVE -DRDSTORE_HELPER $includes \
+            -c "src/$unit.c" -o "$obj" || return 1
+        set -- "$@" -C "link-arg=$obj"
+    done
+    for arg in $link; do set -- "$@" -C "link-arg=$arg"; done
+    rustc --edition=2021 --crate-name rdstore_worker --crate-type=bin \
+        -C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=unwind \
+        src/rust/main.rs "$@" -o "$probe.worker" || return 1
+    "$probe.worker" --probe || return 1
+    mv "$probe.worker" src/rdstore-worker
 }
 
 if test "$rust" != no; then
@@ -65,7 +76,7 @@ if test "$rust" != no; then
     elif ! rust_target_matches; then
         reason="R's C compiler could not link a Rust object"
     elif ! build_rust_backend; then
-        reason="rustc could not build the backend"
+        reason="could not build or run the Rust worker"
     fi
     if test -n "$reason"; then
         echo "rdstore: Rust backend unavailable ($reason)" >&2
@@ -74,25 +85,7 @@ if test "$rust" != no; then
     fi
 fi
 if test "$rust" != no; then
-    # Keep Rust runtime symbols private to this shared library.
-    system_libs=$(sed 's/^native-static-libs: *//' "$probe")
-    case "$(uname -s)" in
-        Darwin)
-            # The compiler driver already links libSystem.
-            system_libs=$(printf '%s\n' "$system_libs" | sed 's/-lSystem //g')
-            # Apple nm can misread embedded bitcode from a newer LLVM.
-            # Keep the native code and its symbols for R's compiled-code check.
-            objcopy="$(rustc --print target-libdir)/../bin/rust-objcopy"
-            if test -x "$objcopy"; then
-                "$objcopy" --remove-section=__LLVM,__bitcode \
-                    --remove-section=__LLVM,__cmdline src/librdstore_backend.a
-            fi
-            exports="-Wl,-exported_symbol,_R_init_rdstore" ;;
-        Linux) exports="-Wl,--exclude-libs,librdstore_backend.a" ;;
-        *) exports= ;;
-    esac
     cppflags="$cppflags -DRDSTORE_RUST"
-    libs="librdstore_backend.a $libs $system_libs $exports"
     echo "rdstore: default reader is Rust, default writer is Rust"
 elif test -n "$libs"; then
     echo "rdstore: default reader is C, default writer is C"

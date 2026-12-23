@@ -10,7 +10,7 @@ const SMALL: usize = 64 * 1024;
 
 #[repr(C)]
 pub struct Completion {
-    position: usize,
+    pub position: usize,
     raw: usize,
     added: usize,
     key: Key,

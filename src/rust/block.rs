@@ -82,10 +82,6 @@ fn open_at(dir: RawFd, path: &CStr) -> Option<File> {
     (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
 }
 
-pub fn directory(path: &CStr) -> Result<File> {
-    open_at(-1, path).ok_or(c"Cannot open block directory")
-}
-
 // Construct and use the context on a single thread. Only owned byte
 // buffers and fixed-size keys pass between the reader and workers.
 pub struct Decoder {

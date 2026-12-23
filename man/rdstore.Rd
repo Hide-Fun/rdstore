@@ -39,7 +39,7 @@ first save. Existing snapshots are untouched and both layouts use
 the same reader.
 
 Set \code{options(rdstore.threads = n)} to select block processing.
-Use 0 for the R backend, 1 for native processing on the calling thread,
+Use 0 for the R backend, 1 for serial native processing,
 or 2 through 8 to limit the number of background workers per operation
 (default 4). Each worker needs its own buffers. Only the calling thread
 accesses R objects. Workers may complete out of order, but stored blocks
@@ -55,8 +55,17 @@ builds the Rust reader and writer if rustc 1.77 or later is available
 on \env{PATH} and can compile them. Use
 \code{R CMD INSTALL --configure-args=--enable-rust .} to require Rust
 or \code{R CMD INSTALL --configure-args=--disable-rust .} to omit it.
-Rust-enabled builds can report a
-compiled-code warning for the Rust runtime's reference to \code{abort}.
+
+The first Rust operation starts a private \file{rdstore-worker} process.
+If the helper cannot be launched at selection time, automatic mode uses C.
+The R session reuses it for both reads and saves. The first call includes
+process startup time. With one worker the helper processes blocks serially.
+With multiple workers it uses Rust standard library threads. R handles
+serialization and index publication. The processes exchange blocks in two
+bounded shared buffers over a private local socket. If the helper stops
+unexpectedly during a request, that operation fails and the next one
+can start a new helper. A failed save can leave unreferenced blocks.
+The helper closes on namespace unload or R session exit.
 
 Set either option to \code{"rust"} or \code{"c"} to require that backend,
 for example \code{options(rdstore.writer = "rust")}. Explicit choices

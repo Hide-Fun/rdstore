@@ -36,7 +36,7 @@ All backends read and write the same version 1 stores without migration.
 | R option | Block processing |
 | --- | --- |
 | `options(rdstore.threads = 4L)` | Default, up to four background workers for independent blocks |
-| `options(rdstore.threads = 1L)` | Native processing on the calling thread, with lower memory use |
+| `options(rdstore.threads = 1L)` | Serial block processing in the Rust helper or on the calling thread in C |
 | `options(rdstore.threads = 0L)` | R backend, also used when the native backend is unavailable |
 
 Values from 2 to 8 set the worker limit for each operation. Workers own
@@ -83,21 +83,35 @@ selections require the requested native backend and a positive worker
 count. Errors propagate without retrying another backend. You can switch
 writers between saves, including when the session cache is enabled.
 
+### Rust worker process
+
+The first Rust operation starts a private `bin/rdstore-worker` executable.
+The R session reuses it across stores, reads, saves and views. It exits
+when the namespace unloads or R closes. A forked R session starts its own
+helper on demand. Only the helper links the Rust runtime. If it terminates
+during a request, R reports an error and the next call can start a new
+helper. If the helper cannot be started at backend selection time,
+`"auto"` can still choose C. The R process publishes an index only after
+the helper acknowledges all blocks. A failed save can leave unreferenced
+blocks.
+
+The helper uses Rust standard library threads. R passes the open block
+directory through a private Unix socket. Two shared buffers (about 4 MiB
+total) overlap block processing with R serialization and restoration.
+If anonymous shared memory is unavailable, the mapping uses a private
+file in R's temporary directory, unlinked immediately after creation.
+The first call includes process startup. The cost of communication is
+most apparent for small objects. Set `rdstore.reader` and `rdstore.writer`
+to `"c"` to keep native processing within R.
+
 Rust handles read-ahead, file reads, decoding and verification. Decoded
 data is local to each read. On writes it checks cached files, hashes
 blocks, skips existing files and compresses and publishes new ones.
 It queues at most two owned blocks per worker.
 Both native writers use the same R serializer, chunker, session cache,
 BLAKE3 and Zstandard libraries and exclusive file publication primitive.
-The R C API stays on the calling thread, outside Rust frames. The adapter
-joins workers on normal return, errors and interrupts.
-
-**Known check warning.** On macOS with R 4.6.0 and rustc 1.93.0,
-`R CMD check --no-manual` reports a compiled-code warning for a reference
-to `abort` in the Rust runtime linked into `librdstore_backend.a`.
-The adapter handles unwinding panics and reports worker failures to R.
-It cannot recover from a runtime abort. Use `--disable-rust` at installation
-to omit the Rust runtime.
+Only the R process calls the R C API. The helper joins its threads at
+the end of each stream. R discards incomplete sessions on interruption.
 
 ## Block boundaries after insertions and deletions
 
@@ -346,7 +360,37 @@ scans the entire object. Insertions and widespread changes can limit reuse.
 
 ## Example timings
 
+### Cost of isolating the Rust runtime
+
+Median milliseconds for Rust **in R (`fca17fa`) → in the helper**, measured
+on Apple Silicon with macOS, R 4.6.0, rustc 1.93.0, Zstandard 1.5.7 and
+four workers. We alternated which version ran first in each pair of
+fresh R sessions. Timing the first call separately, including automatic
+backend selection and process startup, saving `mtcars` took 1.395 → 3.554 ms
+and reading it took 0.471 → 2.910 ms (six pairs per operation).
+
+After startup, we measured 12 pairs of sessions with 16 trials for
+`mtcars` and one per large input in each session. The table uses
+content-defined boundaries, no views and no session cache. The first save
+creates a store. Resaves are unchanged or replace one value.
+The read column uses the median of full reads of each trial's snapshots.
+Restored values, index digests and new block counts matched in every pair.
+
+| Input | New store | Unchanged | One edit | Read |
+| --- | ---: | ---: | ---: | ---: |
+| `mtcars` | 0.677 → 0.770 | 0.242 → 0.290 | 0.394 → 0.461 | 0.139 → 0.180 |
+| Double 16 MiB | 17.404 → 17.077 | 14.417 → 14.290 | 14.451 → 14.355 | 12.927 → 11.797 |
+| Integer 4 MiB | 20.577 → 22.369 | 4.951 → 4.668 | 5.244 → 4.753 | 4.397 → 4.412 |
+| String IDs 4 MiB | 16.237 → 17.032 | 13.811 → 13.694 | 13.705 → 13.337 | 20.441 → 19.587 |
+
+With a warm session cache (`rdstore.reuse = TRUE`), unchanged saves of
+the three vectors took 1.187 → 1.384, 0.952 → 1.050 and 1.270 → 1.378 ms,
+respectively. Results vary with the machine and workload.
+
 ### C and Rust saves
+
+The following C versus Rust tables predate process isolation. Running
+the scripts on the current package includes helper communication.
 
 Run `Rscript --vanilla inst/compare-writers.R 4` after installing with
 Rust. This comparison uses the same inputs as the read benchmark below.
@@ -472,7 +516,7 @@ Each input is saved once to a new content-defined store. The script warms
 each reader twice, alternates their order in each pair and verifies each
 restored object outside the timer. Timings cover the entire `rd_read()`
 call, including the index, block checks and object restoration. Both
-readers use the calling thread for fewer than four blocks.
+readers process fewer than four blocks serially.
 
 Apple Silicon, macOS, R 4.6.0, rustc 1.93.0, Zstandard 1.5.7, four workers,
 warm file cache. Cells show **C → Rust median milliseconds (C / Rust)**.

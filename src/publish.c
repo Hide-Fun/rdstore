@@ -1,4 +1,6 @@
+#ifndef RDSTORE_HELPER
 #include "stream.h"
+#endif
 
 #if defined(RDSTORE_NATIVE) || defined(__APPLE__)
 #include <errno.h>
@@ -71,6 +73,7 @@ const char *rd_publish(int dir, const char *name, const unsigned char *data,
     return error;
 }
 
+#ifndef RDSTORE_HELPER
 SEXP publish_file(SEXP parent, SEXP name, SEXP bytes) {
     if (!Rf_isString(parent) || XLENGTH(parent) != 1 || STRING_ELT(parent, 0) == NA_STRING ||
         !Rf_isString(name) || XLENGTH(name) != 1 || STRING_ELT(name, 0) == NA_STRING ||
@@ -88,6 +91,7 @@ SEXP publish_file(SEXP parent, SEXP name, SEXP bytes) {
     if (error) Rf_error("%s %s/%s", error, path, file);
     return Rf_ScalarLogical(created);
 }
+#endif
 #else
 // Return NULL to let R use its portable hard-link implementation.
 SEXP publish_file(SEXP parent, SEXP name, SEXP bytes) {

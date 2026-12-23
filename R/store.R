@@ -48,6 +48,25 @@ publish <- function(path, bytes, shared = FALSE) {
 
 session_cache <- new.env(parent = emptyenv())
 
+shutdown_worker <- function(state) {
+  if (isTRUE(state$worker)) {
+    state$worker <- FALSE
+    .Call(rust_setup, NULL, NULL)
+  }
+}
+
+.onLoad <- function(libname, pkgname) {
+  path <- file.path(libname, pkgname, "bin", .Platform$r_arch, "rdstore-worker")
+  session_cache$worker <- .Call(rust_setup, normalizePath(path, mustWork = FALSE), tempdir())
+  if (session_cache$worker) {
+    reg.finalizer(session_cache, shutdown_worker, onexit = TRUE)
+  }
+}
+
+.onUnload <- function(libpath) {
+  shutdown_worker(session_cache)
+}
+
 create_directory <- function(path, recursive = FALSE) {
   if (!dir.create(path, showWarnings = FALSE, recursive = recursive) && !dir.exists(path)) {
     stop("Cannot create ", path)
