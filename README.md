@@ -345,6 +345,124 @@ scans the entire object. Insertions and widespread changes can limit reuse.
 
 ## Example timings
 
+### C and Rust saves
+
+Run `Rscript --vanilla inst/compare-writers.R 4` after installing with
+Rust. This comparison uses the same inputs as the read benchmark below.
+Each pair uses independent new stores, the same object and the same worker
+limit. The script alternates which writer goes first. It times the complete
+`rd_save()` call with content-defined boundaries and no views. The first
+save includes store creation. The next two use new IDs in the same store,
+first unchanged, then with one replacement near the middle. Input
+generation, edits and checks are outside the timer. All restored values,
+index bytes and save counters matched across writers.
+
+Apple Silicon, macOS, R 4.6.0, rustc 1.93.0, Zstandard 1.5.7, four workers.
+Cells show **C → Rust median milliseconds (C / Rust)**. A ratio above 1
+favors Rust. Ratios use unrounded times. For the 40 inputs (914 pairs),
+the median of the per-input ratios was **0.996×** for first saves,
+**0.982×** for unchanged saves and **0.985×** for one edit. The OS file
+cache was uncontrolled. Large inputs have fewer pairs to limit disk writes.
+For example, first saves of 64 MiB doubles ranged from 59.9 to 101.8 ms
+in C and 75.9 to 93.4 ms in Rust over just four pairs.
+
+<details>
+<summary>All 40 inputs with the default session cache setting (off)</summary>
+
+| Input | Pairs | First save | Unchanged | One edit |
+| --- | ---: | ---: | ---: | ---: |
+| One integer | 32 | 0.745 → 0.767 (0.971×) | 0.269 → 0.278 (0.966×) | 0.422 → 0.429 (0.984×) |
+| `mtcars` | 32 | 0.714 → 0.762 (0.937×) | 0.261 → 0.267 (0.977×) | 0.412 → 0.418 (0.986×) |
+| Double 1 KiB | 32 | 0.709 → 0.696 (1.018×) | 0.253 → 0.268 (0.944×) | 0.411 → 0.443 (0.929×) |
+| Double 4 KiB | 32 | 0.729 → 0.790 (0.923×) | 0.251 → 0.261 (0.962×) | 0.396 → 0.467 (0.849×) |
+| Double 8 KiB | 32 | 0.702 → 0.806 (0.871×) | 0.266 → 0.276 (0.962×) | 0.437 → 0.440 (0.992×) |
+| Double 16 KiB | 32 | 0.857 → 0.829 (1.034×) | 0.291 → 0.272 (1.070×) | 0.551 → 0.494 (1.114×) |
+| Double 24 KiB | 32 | 0.787 → 0.779 (1.010×) | 0.293 → 0.283 (1.035×) | 0.453 → 0.463 (0.980×) |
+| Double 32 KiB | 32 | 0.882 → 0.928 (0.951×) | 0.360 → 0.393 (0.918×) | 0.612 → 0.633 (0.967×) |
+| Double 40 KiB | 32 | 0.911 → 0.941 (0.969×) | 0.385 → 0.399 (0.965×) | 0.614 → 0.614 (1.001×) |
+| Double 48 KiB | 32 | 0.928 → 0.948 (0.979×) | 0.386 → 0.394 (0.979×) | 0.611 → 0.609 (1.003×) |
+| Double 56 KiB | 32 | 0.960 → 1.003 (0.957×) | 0.403 → 0.415 (0.972×) | 0.627 → 0.636 (0.986×) |
+| Double 64 KiB | 32 | 1.069 → 1.037 (1.031×) | 0.434 → 0.443 (0.982×) | 0.664 → 0.690 (0.963×) |
+| Double 80 KiB | 32 | 1.083 → 1.081 (1.002×) | 0.454 → 0.453 (1.002×) | 0.692 → 0.719 (0.962×) |
+| Double 96 KiB | 32 | 1.073 → 1.088 (0.987×) | 0.465 → 0.478 (0.973×) | 0.718 → 0.751 (0.955×) |
+| Double 112 KiB | 32 | 1.101 → 1.106 (0.996×) | 0.495 → 0.504 (0.983×) | 0.757 → 0.777 (0.974×) |
+| Double 128 KiB | 20 | 1.173 → 1.240 (0.945×) | 0.549 → 0.558 (0.982×) | 0.847 → 0.932 (0.910×) |
+| Double 192 KiB | 20 | 1.337 → 1.347 (0.992×) | 0.648 → 0.621 (1.044×) | 1.045 → 1.060 (0.986×) |
+| Double 256 KiB | 20 | 1.468 → 1.446 (1.015×) | 0.685 → 0.693 (0.989×) | 1.164 → 1.130 (1.030×) |
+| Double 512 KiB | 12 | 2.562 → 2.649 (0.967×) | 1.300 → 1.310 (0.992×) | 2.305 → 2.455 (0.939×) |
+| Double 1 MiB | 12 | 4.250 → 4.466 (0.952×) | 1.936 → 2.071 (0.935×) | 4.069 → 4.002 (1.017×) |
+| Double 2 MiB | 8 | 5.306 → 4.976 (1.066×) | 3.172 → 2.977 (1.066×) | 4.869 → 4.871 (1.000×) |
+| Double 4 MiB | 8 | 7.990 → 7.430 (1.075×) | 5.221 → 5.052 (1.033×) | 6.792 → 6.038 (1.125×) |
+| Double 16 MiB | 6 | 24.571 → 23.710 (1.036×) | 19.341 → 18.862 (1.025×) | 19.579 → 17.450 (1.122×) |
+| Double 64 MiB | 4 | 74.089 → 83.947 (0.883×) | 71.363 → 77.338 (0.923×) | 62.431 → 68.774 (0.908×) |
+| Integer 16 KiB | 32 | 1.248 → 1.254 (0.995×) | 0.383 → 0.385 (0.997×) | 0.809 → 0.803 (1.007×) |
+| Integer 32 KiB | 32 | 2.051 → 2.069 (0.991×) | 0.691 → 0.718 (0.963×) | 1.428 → 1.552 (0.920×) |
+| Integer 64 KiB | 32 | 1.924 → 1.997 (0.963×) | 0.713 → 0.729 (0.978×) | 1.182 → 1.137 (1.040×) |
+| Integer 128 KiB | 20 | 2.557 → 2.370 (1.079×) | 0.784 → 0.766 (1.024×) | 1.148 → 1.120 (1.025×) |
+| Integer 256 KiB | 20 | 2.645 → 2.654 (0.997×) | 0.764 → 0.798 (0.958×) | 1.044 → 1.097 (0.952×) |
+| Integer 1 MiB | 12 | 8.443 → 8.357 (1.010×) | 1.607 → 1.724 (0.932×) | 1.967 → 1.981 (0.993×) |
+| Integer 4 MiB | 8 | 24.310 → 24.470 (0.993×) | 4.459 → 4.799 (0.929×) | 4.821 → 5.191 (0.929×) |
+| Integer 16 MiB | 6 | 116.950 → 113.414 (1.031×) | 19.167 → 21.876 (0.876×) | 17.099 → 20.020 (0.854×) |
+| String IDs 16 KiB | 32 | 0.774 → 0.736 (1.052×) | 0.315 → 0.298 (1.057×) | 0.481 → 0.452 (1.065×) |
+| String IDs 32 KiB | 32 | 0.965 → 0.954 (1.013×) | 0.416 → 0.424 (0.980×) | 0.610 → 0.620 (0.983×) |
+| String IDs 64 KiB | 32 | 1.159 → 1.256 (0.923×) | 0.561 → 0.564 (0.995×) | 0.746 → 0.740 (1.009×) |
+| String IDs 128 KiB | 20 | 1.776 → 1.622 (1.095×) | 0.841 → 0.799 (1.052×) | 1.011 → 0.877 (1.152×) |
+| String IDs 256 KiB | 20 | 2.069 → 2.012 (1.029×) | 1.207 → 1.209 (0.999×) | 1.220 → 1.193 (1.023×) |
+| String IDs 1 MiB | 12 | 5.326 → 4.920 (1.082×) | 3.802 → 3.825 (0.994×) | 3.759 → 3.832 (0.981×) |
+| String IDs 4 MiB | 8 | 18.060 → 16.788 (1.076×) | 13.711 → 13.784 (0.995×) | 13.462 → 13.683 (0.984×) |
+| String IDs 16 MiB | 6 | 67.017 → 63.956 (1.048×) | 52.433 → 53.158 (0.986×) | 52.360 → 53.427 (0.980×) |
+
+</details>
+
+For inputs of at least 1 MiB the script also saves the original input
+again with `rdstore.reuse = TRUE` to prime the cache outside the reported
+timings. A second replacement at the same position uses a different value
+to require a fresh block. Across these 11 inputs (90 pairs), median ratios
+were **0.960×** unchanged and **0.975×** with one edit.
+
+<details>
+<summary>All 11 inputs with a warm session cache</summary>
+
+| Input | Pairs | Unchanged | One edit |
+| --- | ---: | ---: | ---: |
+| Double 1 MiB | 12 | 0.716 → 0.748 (0.956×) | 3.431 → 3.520 (0.975×) |
+| Double 2 MiB | 8 | 0.748 → 0.792 (0.944×) | 3.731 → 3.631 (1.028×) |
+| Double 4 MiB | 8 | 0.825 → 0.675 (1.221×) | 4.255 → 4.469 (0.952×) |
+| Double 16 MiB | 6 | 1.394 → 1.352 (1.031×) | 5.540 → 5.350 (1.036×) |
+| Double 64 MiB | 4 | 2.707 → 3.026 (0.895×) | 4.943 → 5.434 (0.910×) |
+| Integer 1 MiB | 12 | 0.811 → 0.893 (0.907×) | 1.379 → 1.368 (1.008×) |
+| Integer 4 MiB | 8 | 1.167 → 1.136 (1.027×) | 1.461 → 1.506 (0.970×) |
+| Integer 16 MiB | 6 | 2.490 → 2.405 (1.035×) | 2.609 → 2.651 (0.984×) |
+| String IDs 1 MiB | 12 | 0.847 → 0.884 (0.958×) | 1.374 → 1.431 (0.960×) |
+| String IDs 4 MiB | 8 | 1.346 → 1.366 (0.985×) | 1.776 → 1.728 (1.028×) |
+| String IDs 16 MiB | 6 | 3.196 → 3.329 (0.960×) | 3.416 → 3.511 (0.973×) |
+
+</details>
+
+#### Repeated saves of the two largest numeric inputs
+
+`Rscript --vanilla inst/compare-writers.R 4 40` runs 40 more pairs per
+input. For each input it saves the original once, hard-links the immutable
+seed files into a second store and keeps subsequent writes separate.
+Each edit uses a new value. All checks passed. The last column gives
+the middle 50% of paired time changes, `100 × (Rust / C − 1)`.
+
+| Input | Cache | Operation | C → Rust (ms, C / Rust) | Rust faster | Paired change |
+| --- | --- | --- | ---: | ---: | ---: |
+| Double 64 MiB | Off | Unchanged | 54.191 → 54.517 (0.994×) | 17/40 | −3.4% to +6.1% |
+| Double 64 MiB | Off | One edit | 54.015 → 53.400 (1.012×) | 21/40 | −3.7% to +3.0% |
+| Integer 16 MiB | Off | Unchanged | 18.290 → 18.654 (0.981×) | 13/40 | −1.1% to +7.7% |
+| Integer 16 MiB | Off | One edit | 18.100 → 18.354 (0.986×) | 12/40 | −1.4% to +6.7% |
+| Double 64 MiB | Warm | Unchanged | 2.892 → 2.859 (1.011×) | 19/40 | −3.9% to +3.6% |
+| Double 64 MiB | Warm | One edit | 4.915 → 5.015 (0.980×) | 18/40 | −2.3% to +7.0% |
+| Integer 16 MiB | Warm | Unchanged | 4.133 → 4.341 (0.952×) | 17/40 | −5.4% to +8.5% |
+| Integer 16 MiB | Warm | One edit | 4.313 → 4.397 (0.981×) | 19/40 | −9.3% to +9.6% |
+
+With the session cache off, the 8–17% Rust slowdown seen immediately
+after store creation did not persist. Median times differed by at most
+2% in these repeated saves. C was faster in 27 of 40 unchanged and 28
+of 40 edited integer saves. This follow-up excludes first saves.
+
 ### C and Rust reads
 
 Run `Rscript --vanilla inst/compare-readers.R 4` with a Rust-enabled build.
