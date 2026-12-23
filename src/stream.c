@@ -523,17 +523,25 @@ static const unsigned char *fetch_r(void *data, int *n) {
 static SEXP stream_write(SEXP x, SEXP dest, SEXP threads, SEXP cache, SEXP mode) {
     int content = Rf_asLogical(mode) == TRUE;
 #ifdef RDSTORE_NATIVE
-    if (TYPEOF(dest) == STRSXP) return rd_process(x, R_NilValue, dest, threads, cache, content);
+    if (TYPEOF(dest) == STRSXP) return rd_process(x, R_NilValue, dest, threads, cache, content, 0);
 #endif
     if (!Rf_isFunction(dest)) Rf_error("Invalid block writer");
     rd_serialize(x, dest, emit_r, NULL, content);
     return R_NilValue;
 }
 
+static SEXP rust_write(SEXP x, SEXP dest, SEXP threads, SEXP cache, SEXP mode) {
+#ifdef RDSTORE_RUST
+    return rd_process(x, R_NilValue, dest, threads, cache, Rf_asLogical(mode) == TRUE, 1);
+#else
+    Rf_error("Rust writer is unavailable. Reinstall rdstore with --configure-args=--enable-rust");
+#endif
+}
+
 static SEXP stream_read(SEXP src, SEXP ids, SEXP threads) {
 #ifdef RDSTORE_NATIVE
     if (TYPEOF(src) == STRSXP && TYPEOF(ids) == STRSXP)
-        return rd_process(R_NilValue, ids, src, threads, R_NilValue, 0);
+        return rd_process(R_NilValue, ids, src, threads, R_NilValue, 0, 0);
 #endif
     if (!Rf_isFunction(src)) Rf_error("Invalid block reader");
     SEXP holder = PROTECT(Rf_allocVector(VECSXP, 2));
@@ -563,6 +571,7 @@ static SEXP rust_available(void) {
 static const R_CallMethodDef calls[] = {
     {"publish_file", (DL_FUNC)&publish_file, 3},
     {"stream_write", (DL_FUNC)&stream_write, 5},
+    {"rust_write", (DL_FUNC)&rust_write, 5},
     {"stream_read", (DL_FUNC)&stream_read, 3},
     {"rust_read", (DL_FUNC)&rust_read, 3},
     {"rust_available", (DL_FUNC)&rust_available, 0},

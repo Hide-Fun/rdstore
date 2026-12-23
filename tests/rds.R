@@ -65,19 +65,17 @@ check_rds <- function(path, id, x, modes, inspect = identity) {
   bytes <- rds_bytes(x)
   # Keep the result in a list so a missing argument can be compared too.
   expected <- list(inspect(read_reference(bytes)))
-  # Test the installed native readers independently of the default.
-  native <- character()
-  if (.Call(getFromNamespace("native_available", "rdstore"))) native <- "c"
-  if (.Call(getFromNamespace("rust_available", "rdstore"))) native <- c(native, "rust")
-  for (mode in names(modes)) {
+  native <- setdiff(unique(modes$writer), "auto")
+  for (i in seq_len(nrow(modes))) {
+    mode <- modes[i, ]
     options(
-      rdstore.threads = modes[[mode]],
-      rdstore.reuse = mode %in% c("cold", "warm")
+      rdstore.writer = mode$writer, rdstore.threads = mode$threads,
+      rdstore.reuse = mode$policy %in% c("cold", "warm")
     )
-    key <- paste(id, mode, sep = "-")
+    key <- paste(id, mode$writer, mode$policy, sep = "-")
     rd_save(x, path, key, list(copy = identity))
     index <- readRDS(file.path(path, "snapshots", paste0(key, ".rds")))
-    readers <- if (modes[[mode]] == 0L) c("auto", native) else native
+    readers <- if (mode$threads == 0L) c("auto", native) else native
     for (view in list(NULL, "copy")) {
       full <- is.null(view)
       label <- paste(key, if (full) "full" else "view")
@@ -86,7 +84,7 @@ check_rds <- function(path, id, x, modes, inspect = identity) {
         stop("saveRDS stream mismatch for ", label)
       }
       for (reader in readers) {
-        threads <- modes[[mode]]
+        threads <- mode$threads
         # Both native readers must accept snapshots written by the R codec.
         if (reader != "auto" && threads == 0L) threads <- 4L
         options(rdstore.reader = reader, rdstore.threads = threads)
@@ -103,15 +101,25 @@ check_rds <- function(path, id, x, modes, inspect = identity) {
 }
 
 test_rds <- function() {
-  old <- options(rdstore.threads = 4L, rdstore.reuse = FALSE, rdstore.reader = "auto")
+  old <- options(
+    rdstore.threads = 4L, rdstore.reuse = FALSE,
+    rdstore.reader = "auto", rdstore.writer = "auto"
+  )
   path <- tempfile()
   on.exit({
     options(old)
     unlink(path, recursive = TRUE)
   })
-  modes <- c(callback = 0L)
-  if (getFromNamespace("codec_threads", "rdstore")() > 0L) {
-    modes <- c(modes, serial = 1L, parallel = 4L, cold = 4L, warm = 4L)
+  # Test each installed writer and reader independently of the defaults.
+  native <- character()
+  if (.Call(getFromNamespace("native_available", "rdstore"))) native <- "c"
+  if (.Call(getFromNamespace("rust_available", "rdstore"))) native <- c(native, "rust")
+  modes <- data.frame(writer = "auto", policy = "callback", threads = 0L)
+  for (writer in native) {
+    modes <- rbind(modes, data.frame(
+      writer, policy = c("serial", "parallel", "cold", "warm"),
+      threads = c(1L, 4L, 4L, 4L)
+    ))
   }
 
   tagged <- rawToChar(as.raw(0xff))

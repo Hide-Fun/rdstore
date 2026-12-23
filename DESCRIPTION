@@ -12,5 +12,5 @@ Imports: digest (>= 0.6.37)
 Suggests: data.table, Matrix, S4Vectors, SummarizedExperiment
 SystemRequirements: R with Zstandard support. Optional native backend on
     POSIX systems with pkg-config, libzstd (>= 1.4.0) and POSIX threads.
-    The default Rust reader additionally uses rustc (>= 1.77) when available.
+    The Rust reader and writer additionally use rustc (>= 1.77) when available.
 Encoding: UTF-8

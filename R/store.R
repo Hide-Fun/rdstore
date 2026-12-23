@@ -70,6 +70,24 @@ prepare_store <- function(store, blocks) {
   if (mode == "auto") file.exists(marker) else mode == "content"
 }
 
+writer_backend <- function(threads = codec_threads()) {
+  writer <- getOption("rdstore.writer", "auto")
+  if (!is.character(writer) || length(writer) != 1L ||
+      !writer %in% c("auto", "c", "rust")) {
+    stop("rdstore.writer must be 'auto', 'c' or 'rust'")
+  }
+  if (writer == "auto") {
+    return(if (threads == 0L) "r" else "c")
+  }
+  if (threads == 0L) {
+    stop("An explicit native writer requires a native build and rdstore.threads > 0")
+  }
+  if (writer == "rust" && !.Call(rust_available)) {
+    stop("Rust writer is unavailable. Reinstall rdstore with --configure-args=--enable-rust")
+  }
+  writer
+}
+
 rd_save <- function(x, store, id, views = list()) {
     path <- index_path(store, id)
     if (file.exists(path)) stop("Snapshot already exists")
@@ -80,6 +98,8 @@ rd_save <- function(x, store, id, views = list()) {
                   all(vapply(views, is.function, logical(1))))
     }
     threads <- codec_threads()
+    writer <- writer_backend(threads)
+    write_blocks <- if (writer == "rust") rust_write else stream_write
     force(x)
     values <- lapply(views, function(f) f(x))
     blocks <- file.path(store, "blocks")
@@ -89,8 +109,8 @@ rd_save <- function(x, store, id, views = list()) {
     entry <- if (reuse) session_cache$entry
     if (reuse && is.null(entry)) entry <- list()
     encode <- function(object, cache = NULL) {
-        if (threads > 0L) {
-            result <- .Call(stream_write, object, path.expand(blocks), threads, cache, content)
+        if (writer != "r") {
+            result <- .Call(write_blocks, object, path.expand(blocks), threads, cache, content)
             if (!is.null(cache)) entry <<- result$cache
             count <<- count + result$new_blocks
             added <<- added + result$added_bytes

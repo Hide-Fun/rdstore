@@ -84,6 +84,6 @@ int rd_available(Store *s, SEXP keys);
 int rd_strings(Leaf *leaf, SEXP x, SEXP cache, Store *store, Reuse *r);
 SEXP rd_prepare(SEXP x, SEXP cache, Store *store, Reuse *r);
 SEXP rd_cache(Reuse *r, SEXP ids);
-SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache, int content);
+SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache, int content, int rust);
 #endif
 #endif

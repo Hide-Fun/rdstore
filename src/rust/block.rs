@@ -6,12 +6,31 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::ptr;
 
-const BLOCK: usize = 1 << 20;
+pub const BLOCK: usize = 1 << 20;
 
 extern "C" {
     fn rd_reader_openat(dir: c_int, path: *const c_char) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn rd_key(bytes: *const u8, len: usize, key: *mut c_char);
+    fn rd_block_status(dir: c_int, name: *const c_char) -> c_int;
+    fn rd_publish(
+        dir: c_int,
+        name: *const c_char,
+        data: *const u8,
+        len: usize,
+        created: *mut c_int,
+    ) -> *const c_char;
+    fn ZSTD_createCCtx() -> *mut c_void;
+    fn ZSTD_freeCCtx(ctx: *mut c_void) -> usize;
+    fn ZSTD_compressBound(size: usize) -> usize;
+    fn ZSTD_compressCCtx(
+        ctx: *mut c_void,
+        dst: *mut u8,
+        capacity: usize,
+        src: *const u8,
+        size: usize,
+        level: c_int,
+    ) -> usize;
     fn ZSTD_createDCtx() -> *mut c_void;
     fn ZSTD_freeDCtx(ctx: *mut c_void) -> usize;
     fn ZSTD_getFrameContentSize(src: *const u8, size: usize) -> u64;
@@ -25,6 +44,7 @@ extern "C" {
     fn ZSTD_isError(code: usize) -> c_uint;
 }
 
+#[repr(transparent)]
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Key([u8; 65]);
 
@@ -36,6 +56,23 @@ impl Key {
         let mut key = Self([0; 65]);
         key.0[..64].copy_from_slice(id);
         Ok(key)
+    }
+
+    pub fn hash(bytes: &[u8]) -> Self {
+        let mut key = Self([0; 65]);
+        unsafe { rd_key(bytes.as_ptr(), bytes.len(), key.0.as_mut_ptr().cast()) };
+        key
+    }
+
+    pub fn present(self, dir: RawFd) -> Result<bool> {
+        // Parsed and hashed keys always end in NUL. The directory belongs
+        // to the stream and stays open until its workers have joined.
+        match unsafe { rd_block_status(dir, self.0.as_ptr().cast()) } {
+            1 => Ok(true),
+            0 => Ok(false),
+            -1 => Err(c"Invalid block file"),
+            _ => Err(c"Cannot inspect block"),
+        }
     }
 }
 
@@ -124,14 +161,79 @@ impl Decoder {
         if len == 0 || len > capacity || unsafe { ZSTD_isError(len) } != 0 {
             return Err(c"Invalid block");
         }
-        let mut actual = [0u8; 65];
-        unsafe {
-            output.set_len(len);
-            rd_key(output.as_ptr(), len, actual.as_mut_ptr().cast());
-        }
-        if actual != key.0 {
+        unsafe { output.set_len(len) };
+        if Key::hash(output) != key {
             return Err(c"Corrupt block");
         }
         Ok(())
+    }
+}
+
+pub struct Encoder {
+    packed: Vec<u8>,
+    context: *mut c_void,
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe { ZSTD_freeCCtx(self.context) };
+    }
+}
+
+impl Encoder {
+    pub fn new() -> Self {
+        Self {
+            packed: Vec::new(),
+            context: ptr::null_mut(),
+        }
+    }
+
+    // Zero added bytes means another snapshot or worker owns this block.
+    pub fn write(&mut self, dir: RawFd, key: Key, bytes: &[u8]) -> Result<usize> {
+        if key.present(dir)? {
+            return Ok(0);
+        }
+        if self.context.is_null() {
+            self.context = unsafe { ZSTD_createCCtx() };
+            if self.context.is_null() {
+                return Err(c"Out of memory");
+            }
+        }
+        let bound = unsafe { ZSTD_compressBound(bytes.len()) };
+        self.packed.clear();
+        self.packed
+            .try_reserve_exact(bound)
+            .map_err(|_| c"Out of memory")?;
+        // Match v1's level 3. Only publish bytes initialized by Zstandard.
+        let n = unsafe {
+            ZSTD_compressCCtx(
+                self.context,
+                self.packed.as_mut_ptr(),
+                bound,
+                bytes.as_ptr(),
+                bytes.len(),
+                3,
+            )
+        };
+        if n == 0 || n > bound || unsafe { ZSTD_isError(n) } != 0 {
+            return Err(c"Cannot compress block");
+        }
+        unsafe { self.packed.set_len(n) };
+        let mut created = 0;
+        // The shared POSIX primitive installs without replacement and
+        // returns NULL or a static, NUL-terminated error literal.
+        let error = unsafe {
+            rd_publish(
+                dir,
+                key.0.as_ptr().cast(),
+                self.packed.as_ptr(),
+                n,
+                &mut created,
+            )
+        };
+        if !error.is_null() {
+            return Err(unsafe { CStr::from_ptr(error) });
+        }
+        Ok(if created != 0 { n } else { 0 })
     }
 }

@@ -1,24 +1,32 @@
 #include "stream.h"
 
 #ifdef RDSTORE_RUST
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-// Use the host's POSIX flags and sigset_t. These two helpers may run on
-// workers and must never call R. The Rust caller owns every returned fd.
+// Use the host's POSIX flags, stat and sigset_t. These helpers may run
+// on workers and must never call R. Rust owns every returned fd.
 int rd_reader_openat(int dir, const char *path) {
     if (dir < 0) return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     return openat(dir, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 }
 
-int rd_reader_mask_interrupts(void) {
+int rd_worker_mask_interrupts(void) {
     sigset_t interrupts;
     sigemptyset(&interrupts);
     sigaddset(&interrupts, SIGINT);
     return pthread_sigmask(SIG_BLOCK, &interrupts, NULL);
+}
+
+int rd_block_status(int dir, const char *name) {
+    struct stat info;
+    if (fstatat(dir, name, &info, 0) == 0) return S_ISREG(info.st_mode) ? 1 : -1;
+    return errno == ENOENT ? 0 : -2;
 }
 
 typedef struct RustReader RustReader;

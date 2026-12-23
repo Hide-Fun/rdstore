@@ -31,7 +31,7 @@ On POSIX systems, installation enables the native backend when `pkg-config`
 finds `libzstd` 1.4 or later and the compiler can link it. It uses the bundled
 [BLAKE3 C implementation](src/blake3/README.md) and POSIX threads.
 Otherwise, the package uses `digest` and R's Zstandard functions.
-Both backends read and write the same version 1 stores without migration.
+All backends read and write the same version 1 stores without migration.
 
 | R option | Block processing |
 | --- | --- |
@@ -44,14 +44,14 @@ their compression contexts and buffers. The calling thread handles all R
 objects, view functions, serialization and index ordering. Consider one
 worker when running many R processes concurrently.
 
-### Choosing the reader
+### Choosing readers and writers
 
-`R CMD INSTALL .` builds the **Rust reader by default** on native builds
+`R CMD INSTALL .` builds the Rust reader and writer on native builds
 with a compatible `rustc` 1.77 or later on `PATH`. It uses the Rust standard
 library directly and downloads no crates. If the compiler is missing,
-too old, targets a different architecture or cannot compile the reader,
-installation keeps the C reader. Without the native dependencies, the
-package uses R. The installation log reports the default reader.
+too old, targets a different architecture or cannot compile the backend,
+installation keeps C. Without the native dependencies, the package
+uses R. The installation log reports both defaults.
 To require Rust or leave it out, use one of these commands.
 
 ```sh
@@ -64,24 +64,36 @@ options(rdstore.reader = "c")  # Use C even when Rust is installed
 restored <- rd_read(store, "first")
 options(rdstore.reader = "auto")
 beta <- rd_read(store, "first", "beta")
+
+options(rdstore.writer = "rust")  # Opt in for saves, including views
+rd_save(fit, store, "second", views)
+options(rdstore.writer = "auto")
 ```
 
-The default `"auto"` uses the first available reader in the order Rust,
-C, R. Setting `rdstore.threads = 0L` selects R in automatic mode.
-Explicit `"c"` and `"rust"` selections require the corresponding native
-reader and a positive worker count. Read errors are reported directly.
-This option affects only `rd_read()`, including named views. Saving still
-uses C or R. Existing v1 stores need no migration.
+The two options are independent. Both default to `"auto"`.
 
-Rust handles read-ahead, file reads, decoding and verification. Its workers
-own their buffers and share the same Zstandard and BLAKE3 implementations
-as C. The R C API stays on the calling thread. The adapter runs R's
-unserializer outside Rust frames and joins workers on normal return,
-errors and interrupts. No decoded data is cached between calls.
+| Option | Automatic selection | Explicit selections |
+| --- | --- | --- |
+| `rdstore.reader` for `rd_read()` | **Rust**, then C, then R | `"rust"`, `"c"` |
+| `rdstore.writer` for `rd_save()` | **C**, then R | `"rust"`, `"c"` |
+
+Setting `rdstore.threads = 0L` selects R in automatic mode. Explicit
+selections require the requested native backend and a positive worker
+count. Errors propagate without retrying another backend. You can switch
+writers between saves, including when the session cache is enabled.
+
+Rust handles read-ahead, file reads, decoding and verification. Decoded
+data is local to each read. On writes it checks cached files, hashes
+blocks, skips existing files and compresses and publishes new ones.
+It queues at most two owned blocks per worker.
+Both native writers use the same R serializer, chunker, session cache,
+BLAKE3 and Zstandard libraries and exclusive file publication primitive.
+The R C API stays on the calling thread, outside Rust frames. The adapter
+joins workers on normal return, errors and interrupts.
 
 **Known check warning.** On macOS with R 4.6.0 and rustc 1.93.0,
 `R CMD check --no-manual` reports a compiled-code warning for a reference
-to `abort` in the Rust runtime linked into `librdstore_reader.a`.
+to `abort` in the Rust runtime linked into `librdstore_backend.a`.
 The adapter handles unwinding panics and reports worker failures to R.
 It cannot recover from a runtime abort. Use `--disable-rust` at installation
 to omit the Rust runtime.
@@ -92,7 +104,7 @@ New stores use **content-defined chunking** by default. After a string
 grows, a row is inserted or a label changes length, the writer can find
 the same boundary in the unchanged suffix and share the blocks that
 follow. This works on the serialized bytes of the full object and each
-view, across R sessions and on both backends. It does not require
+view, across R sessions and on all backends. It does not require
 `rdstore.reuse`.
 
 | `rdstore.chunking` option | Saves |
@@ -294,10 +306,12 @@ Run `Rscript --vanilla tests/rds.R` after installation. The test compares
 the decompressed blocks in order with the bytes written by `saveRDS()` to
 a binary connection. It also compares full and view reads with `readRDS()`,
 including shared references, cycles, closures and delayed bindings.
-It covers the R backend and each installed native reader, including
+It covers the R backend and each installed native writer and reader, including
 snapshots written by the R backend. Native cases use one and four workers
 and two successive saves with reuse enabled. Cases for data.table, Matrix
-and SummarizedExperiment run when installed.
+and SummarizedExperiment run when installed. `tests/writers.R` compares
+the compressed files, v1 indexes and counters from independent C and Rust
+stores, switches writers with a warm cache and checks failure recovery.
 
 ## Storage and integrity
 

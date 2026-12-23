@@ -44,12 +44,12 @@ END
     $cc "$probe.o" -o "$probe"
 }
 
-build_rust_reader() {
+build_rust_backend() {
     # Build offline, using the same source in auto and required builds.
-    echo "rdstore: building the Rust reader with $version"
-    rustc --edition=2021 --crate-name rdstore_reader --crate-type=staticlib \
+    echo "rdstore: building the Rust reader and writer with $version"
+    rustc --edition=2021 --crate-name rdstore_backend --crate-type=staticlib \
         -C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=unwind -C relocation-model=pic \
-        --print native-static-libs="$probe" src/rust/lib.rs -o src/librdstore_reader.a
+        --print native-static-libs="$probe" src/rust/lib.rs -o src/librdstore_backend.a
 }
 
 if test "$rust" != no; then
@@ -64,11 +64,11 @@ if test "$rust" != no; then
         reason="rustc 1.77 or later required (found $version)"
     elif ! rust_target_matches; then
         reason="R's C compiler could not link a Rust object"
-    elif ! build_rust_reader; then
-        reason="rustc could not build the reader"
+    elif ! build_rust_backend; then
+        reason="rustc could not build the backend"
     fi
     if test -n "$reason"; then
-        echo "rdstore: Rust reader unavailable ($reason)" >&2
+        echo "rdstore: Rust backend unavailable ($reason)" >&2
         if test "$rust" = yes; then exit 1; fi
         rust=no
     fi
@@ -85,19 +85,19 @@ if test "$rust" != no; then
             objcopy="$(rustc --print target-libdir)/../bin/rust-objcopy"
             if test -x "$objcopy"; then
                 "$objcopy" --remove-section=__LLVM,__bitcode \
-                    --remove-section=__LLVM,__cmdline src/librdstore_reader.a
+                    --remove-section=__LLVM,__cmdline src/librdstore_backend.a
             fi
             exports="-Wl,-exported_symbol,_R_init_rdstore" ;;
-        Linux) exports="-Wl,--exclude-libs,librdstore_reader.a" ;;
+        Linux) exports="-Wl,--exclude-libs,librdstore_backend.a" ;;
         *) exports= ;;
     esac
     cppflags="$cppflags -DRDSTORE_RUST"
-    libs="librdstore_reader.a $libs $system_libs $exports"
-    echo "rdstore: default reader is Rust"
+    libs="librdstore_backend.a $libs $system_libs $exports"
+    echo "rdstore: default reader is Rust, default writer is C"
 elif test -n "$libs"; then
-    echo "rdstore: default reader is C"
+    echo "rdstore: default reader is C, default writer is C"
 else
-    echo "rdstore: default reader is R"
+    echo "rdstore: default reader is R, default writer is R"
 fi
 cat > src/Makevars <<END
 PKG_CPPFLAGS = $cppflags

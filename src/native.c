@@ -7,6 +7,21 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
+#ifdef RDSTORE_RUST
+typedef struct RustWriter RustWriter;
+// Mirrors writer::Completion. Position zero means no completed block.
+typedef struct {
+    size_t position, raw, added;
+    char key[65];
+} RustBlock;
+const char *rd_writer_new(int dir, int workers, RustWriter **writer);
+const char *rd_writer_available(RustWriter *writer, const unsigned char keys[][64],
+                                size_t count, int *ready);
+const char *rd_writer_next(RustWriter *writer, size_t position, const unsigned char *bytes,
+                           size_t n, RustBlock *result);
+const char *rd_writer_drop(RustWriter *writer);
+#endif
+
 enum {
     MAX_WORKERS = 8,
     MIN_IDS = 64,
@@ -37,6 +52,11 @@ struct Store {
     Slot slots[MAX_WORKERS];
     R_xlen_t i, scheduled;
     // Writer state.
+    int rust;
+#ifdef RDSTORE_RUST
+    RustWriter *writer;
+    const char *cleanup_error;
+#endif
     Previous previous[2];
     Block repeated[2];
     int buffered;
@@ -67,6 +87,26 @@ static const char *check_keys(Codec *c, Block *b) {
 
 int rd_available(Store *s, SEXP keys) {
     int n = LENGTH(keys);
+#ifdef RDSTORE_RUST
+    if (s->writer && n) {
+        // A cache entry is bounded by the payload budget. Only copy keys,
+        // never R pointers, and finish the check before serialization starts.
+        unsigned char (*ids)[64] = (unsigned char (*)[64])R_alloc(n, 64);
+        size_t count = 0;
+        SEXP last = R_NilValue;
+        for (int i = 0; i < n; i++) {
+            SEXP id = STRING_ELT(keys, i);
+            if (id == last) continue;
+            last = id;
+            if (LENGTH(id) != 64) return 0;
+            memcpy(ids[count++], CHAR(id), 64);
+        }
+        int ready;
+        const char *error = rd_writer_available(s->writer, ids, count, &ready);
+        if (error) Rf_error("%s", error);
+        return ready;
+    }
+#endif
     int workers = n < MIN_IDS ? 1 : s->threads;
     if (workers > CHECK_WORKERS) workers = CHECK_WORKERS;
     SEXP last = R_NilValue;
@@ -106,6 +146,10 @@ int rd_available(Store *s, SEXP keys) {
 
 static void cleanup(void *data) {
     Store *s = data;
+#ifdef RDSTORE_RUST
+    // Join even on R errors or interrupts, before closing the borrowed fd.
+    if (s->writer) s->cleanup_error = rd_writer_drop(s->writer);
+#endif
     for (int i = 0; i < MAX_WORKERS; i++) free_worker(&s->slots[i].worker);
     for (int i = 0; i < HISTORY; i++) free(s->recent[i].block.raw.data);
     for (int i = 0; i < 2; i++) free(s->repeated[i].raw.data);
@@ -120,18 +164,39 @@ static void check(Slot *slot) {
 }
 
 // Only the main thread constructs the index, always in serialization order.
+static void record_block(Store *s, R_xlen_t position, const char *key, size_t raw, size_t added) {
+    SET_STRING_ELT(s->ids, position - 1, Rf_mkChar(key));
+    if (added) {
+        s->count++;
+        s->added += added;
+    } else {
+        s->reused += raw;
+    }
+}
+
+#ifdef RDSTORE_RUST
+// A push can complete an earlier write. Drain by passing position zero.
+// No R API calls run inside a Rust frame.
+static int rust_block(Store *s, size_t position, const unsigned char *bytes, size_t n) {
+    RustBlock b = {0};
+    const char *error = rd_writer_next(s->writer, position, bytes, n, &b);
+    if (error) {
+        if (b.key[0]) Rf_error("%s %s", error, b.key);
+        Rf_error("%s", error);
+    }
+    if (!b.position) return 0;
+    if (b.position > (size_t)s->i) Rf_error("Invalid Rust block position");
+    record_block(s, b.position, b.key, b.raw, b.added);
+    return 1;
+}
+#endif
+
 static void finish_write(Store *s, Slot *slot) {
     if (!slot->position[0]) return;
     check(slot);
     for (int j = 0; j < slot->worker.count; j++) {
         Block *b = &slot->worker.blocks[j];
-        SET_STRING_ELT(s->ids, slot->position[j] - 1, Rf_mkChar(b->key));
-        if (b->added) {
-            s->count++;
-            s->added += b->added;
-        } else {
-            s->reused += b->size;
-        }
+        record_block(s, slot->position[j], b->key, b->size, b->added);
         slot->position[j] = 0;
     }
 }
@@ -156,6 +221,12 @@ static void emit(void *data, const unsigned char *bytes, int n, SEXP key) {
         s->reused += n;
         return;
     }
+#ifdef RDSTORE_RUST
+    if (s->writer) {
+        rust_block(s, ++s->i, bytes, n);
+        return;
+    }
+#endif
 
     // Keep a confirmed repeat in each size class, independently of the
     // rotating slots. A one-off edit must not evict a long run of repeats.
@@ -360,6 +431,12 @@ static SEXP run(void *data) {
         UNPROTECT(1);
         return x;
     }
+#ifdef RDSTORE_RUST
+    if (s->rust) {
+        const char *error = rd_writer_new(s->dir, s->threads, &s->writer);
+        if (error) Rf_error("%s", error);
+    }
+#endif
     PROTECT_WITH_INDEX(s->ids = Rf_allocVector(STRSXP, 64), &s->index);
     Reuse r = {.content = s->content};
     // Root staged blocks until all workers have supplied their v1 keys.
@@ -381,8 +458,15 @@ static SEXP run(void *data) {
         SET_VECTOR_ELT(r.staged, i, leaf->parts);
     }
     rd_serialize(proxy, s, emit, r.count ? &r : NULL, s->content);
-    dispatch_write(s, s->i > 1);
-    for (int k = 0; k < s->threads; k++) finish_write(s, &s->slots[k]);
+#ifdef RDSTORE_RUST
+    if (s->writer) {
+        while (rust_block(s, 0, NULL, 0)) R_CheckUserInterrupt();
+    } else
+#endif
+    {
+        dispatch_write(s, s->i > 1);
+        for (int k = 0; k < s->threads; k++) finish_write(s, &s->slots[k]);
+    }
     const char *names[] = {"ids", "new_blocks", "added_bytes", "reused_raw_bytes", "cache", ""};
     SEXP result = PROTECT(Rf_mkNamed(VECSXP, names));
     SET_VECTOR_ELT(result, 0, Rf_xlengthgets(s->ids, s->i));
@@ -394,15 +478,20 @@ static SEXP run(void *data) {
     return result;
 }
 
-SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache, int content) {
-    if (XLENGTH(path) != 1 || STRING_ELT(path, 0) == NA_STRING)
+SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache, int content, int rust) {
+    if (TYPEOF(path) != STRSXP || XLENGTH(path) != 1 || STRING_ELT(path, 0) == NA_STRING)
         Rf_error("Invalid block directory");
     if (ids != R_NilValue && TYPEOF(ids) != STRSXP) Rf_error("Invalid block IDs");
     int count = Rf_asInteger(threads);
     if (count < 1 || count > MAX_WORKERS) Rf_error("Invalid worker count");
     Store s = {.x = x, .cache = cache, .content = content, .ids = ids,
                .path = Rf_translateChar(STRING_ELT(path, 0)),
-               .dir = -1, .threads = count};
-    return R_ExecWithCleanup(run, &s, cleanup, &s);
+               .dir = -1, .threads = count, .rust = rust};
+    SEXP result = PROTECT(R_ExecWithCleanup(run, &s, cleanup, &s));
+#ifdef RDSTORE_RUST
+    if (s.cleanup_error) Rf_error("%s", s.cleanup_error);
+#endif
+    UNPROTECT(1);
+    return result;
 }
 #endif
