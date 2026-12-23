@@ -80,6 +80,7 @@ impl Packet {
         if self.count > BATCH {
             return Err(c"Invalid Rust write request");
         }
+        let mut inline = finish && writer.can_finish_inline(&self.sizes[..self.count]);
         let mut offset = 0;
         for i in 0..self.count {
             let n = self.sizes[i];
@@ -89,11 +90,17 @@ impl Packet {
             }
             let out = &mut self.results[self.done];
             out.position = 0;
-            writer.push(self.positions[i], &self.bytes[offset..offset + n], out)?;
+            let bytes = &self.bytes[offset..offset + n];
+            if inline {
+                inline = writer.try_inline(self.positions[i], bytes, i + 1 == self.count, out)?;
+            }
+            if !inline {
+                writer.push(self.positions[i], bytes, out)?;
+            }
             offset += n;
             self.done += usize::from(out.position != 0);
         }
-        if finish {
+        if finish && !inline {
             // At most BATCH pending completions can remain after the pushes.
             while self.done < self.results.len() {
                 let out = &mut self.results[self.done];

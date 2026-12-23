@@ -1,7 +1,10 @@
 library(rdstore)
 
 test_small <- function() {
-  old <- options(rdstore.reuse = FALSE, rdstore.chunking = "auto")
+  old <- options(
+    rdstore.reuse = FALSE, rdstore.chunking = "auto",
+    rdstore.reader = "auto", rdstore.writer = "auto", rdstore.threads = 4L
+  )
   root <- tempfile("small-[store]-")
   on.exit({
     options(old)
@@ -54,10 +57,10 @@ test_small <- function() {
     identical(rd_read(path, "race"), "winner")
   )
 
-  # Neither filling the prefix nor growing past it should introduce a cut.
+  # Check both sides of the metadata buffer, block and inline write limits.
   # Pin the whole-block key independently of the streaming implementation.
   overhead <- length(serialize(raw(), NULL, version = 3))
-  for (size in c(4096L + (-1:1), 32768L + (-1:1))) {
+  for (size in c(4096L + (-1:1), 32768L + (-1:1), 65536L + (-1:1))) {
     x <- as.raw(seq_len(size - overhead) %% 256L)
     bytes <- serialize(x, NULL, version = 3)
     stopifnot(length(bytes) == size)
@@ -66,6 +69,7 @@ test_small <- function() {
       ids <- paste(mode, size, c("native", "r"), sep = "-")
       options(rdstore.threads = 4L)
       rd_save(x, path, ids[1], list(copy = identity))
+      stopifnot(identical(rd_read(path, ids[1]), x), identical(rd_read(path, ids[1], "copy"), x))
       options(rdstore.threads = 0L)
       same <- rd_save(x, path, ids[2], list(copy = identity))
       idx <- small_index(ids[1])
@@ -79,6 +83,29 @@ test_small <- function() {
         stopifnot(identical(idx$full, key))
       }
     }
+  }
+
+  # A failed publication in a short packet must report the offending key,
+  # even when the preceding block has already been acknowledged as reused.
+  if (.Call(getFromNamespace("rust_available", "rdstore"))) {
+    options(rdstore.threads = 4L, rdstore.writer = "rust", rdstore.chunking = "fixed")
+    x <- raw(32769L - overhead)
+    rd_save(x, path, "prefix")
+    x[length(x)] <- as.raw(77L)
+    key <- digest::digest(as.raw(77L), algo = "blake3", serialize = FALSE)
+    obstacle <- file.path(blocks, key)
+    stopifnot(dir.create(obstacle))
+    msg <- tryCatch(rd_save(x, path, "retry"), error = conditionMessage)
+    stopifnot(
+      identical(msg, paste("Invalid block file", key)),
+      !file.exists(file.path(snapshots, "retry.rds"))
+    )
+    unlink(obstacle, recursive = TRUE, expand = FALSE)
+    result <- rd_save(x, path, "retry")
+    stopifnot(
+      result$new_blocks == 1, result$reused_raw_bytes == 32768,
+      identical(rd_read(path, "retry"), x)
+    )
   }
   stopifnot(!length(list.files(c(blocks, snapshots), "^\\.rdstore-", all.files = TRUE)))
 }

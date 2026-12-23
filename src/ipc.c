@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -125,6 +126,10 @@ static Session *start(void) {
     int buffer = shared_buffer();
     if (buffer < 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, pair) ||
         fcntl(pair[0], F_SETFD, FD_CLOEXEC)) goto fail;
+    // Wait directly for replies, waking periodically to check R interrupts.
+    // This is a receive interval, never a deadline on an operation.
+    struct timeval interval = {.tv_usec = 100000};
+    if (setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &interval, sizeof(interval))) goto fail;
 #ifdef SO_NOSIGPIPE
     int one = 1;
     if (setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) goto fail;
@@ -190,16 +195,27 @@ SEXP rust_setup(SEXP path, SEXP tmp) {
     return Rf_ScalarLogical(TRUE);
 }
 
+// An idle channel must have no reply pending. Detect both EOF and unexpected
+// data without setting up a poll set for every backend selection and stream.
+static int idle_channel(int socket) {
+#ifdef MSG_DONTWAIT
+    char byte;
+    ssize_t n;
+    do { n = recv(socket, &byte, 1, MSG_PEEK | MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+#else
+    struct pollfd check = {.fd = socket, .events = POLLIN};
+    return poll(&check, 1, 0) == 0;
+#endif
+}
+
 // Automatic selection can still use C if spawning is disallowed. Once
 // requests have started, transport and codec errors always propagate to R.
 int rd_rust_ready(void) {
     if (!program[0]) return 0;
-    if (idle) {
-        struct pollfd check = {.fd = idle->socket, .events = POLLIN};
-        if (idle->owner != getpid() || poll(&check, 1, 0) > 0) {
-            release(idle);
-            idle = NULL;
-        }
+    if (idle && (idle->owner != getpid() || !idle_channel(idle->socket))) {
+        release(idle);
+        idle = NULL;
     }
     if (!idle) idle = start();
     return idle != NULL;
@@ -266,16 +282,13 @@ Packet *rd_job_wait(RustJob *job) {
     Session *s = job->session;
     Packet *p = job->pending;
     if (!p) Rf_error("Missing Rust worker request");
-    struct pollfd poller = {.fd = s->socket, .events = POLLIN};
-    for (;;) {
-        int ready = poll(&poller, 1, 100);
-        if (ready > 0) break;
-        if (ready < 0 && errno != EINTR) Rf_error("Cannot wait for Rust worker process");
-        R_CheckUserInterrupt();
-    }
     char reply;
     ssize_t n;
-    do { n = recv(s->socket, &reply, 1, 0); } while (n < 0 && errno == EINTR);
+    for (;;) {
+        n = recv(s->socket, &reply, 1, 0);
+        if (n >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) break;
+        R_CheckUserInterrupt();
+    }
     if (n != 1 || reply != '.') Rf_error("Rust worker process stopped unexpectedly");
     if (p->version != RD_PROTOCOL || p->packet_size != sizeof(Packet) ||
         p->finished > 1 || p->error[sizeof(p->error) - 1])

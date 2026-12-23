@@ -56,7 +56,6 @@ pub struct Writer {
     workers: Vec<Option<WriteWorker>>,
     order: VecDeque<usize>,
     cursor: usize,
-    first: Option<Input>,
     recent: [Option<(Key, Vec<u8>)>; 2],
 }
 
@@ -71,7 +70,6 @@ impl Writer {
             workers: (0..workers).map(|_| None).collect(),
             order: VecDeque::with_capacity(workers * DEPTH),
             cursor: 0,
-            first: None,
             recent: [None, None],
         })
     }
@@ -154,15 +152,41 @@ impl Writer {
             .unwrap_or_default())
     }
 
+    // A small final packet can be processed from the borrowed shared buffer
+    // if there are no earlier writes in flight.
+    pub fn can_finish_inline(&self, sizes: &[usize]) -> bool {
+        self.order.is_empty() && sizes.iter().copied().fold(0, usize::saturating_add) <= SMALL
+    }
+
+    // Skip a reused prefix (often a short header) without starting workers.
+    // As soon as multiple blocks may need publication, keep them parallel.
+    pub fn try_inline(
+        &mut self,
+        position: usize,
+        bytes: &[u8],
+        last: bool,
+        out: &mut Completion,
+    ) -> Result<bool> {
+        let key = Key::hash(bytes);
+        let added = if last || self.workers.len() == 1 {
+            self.local.write(self.dir, key, bytes)
+        } else {
+            match key.present(self.dir) {
+                Ok(true) => Ok(0),
+                Ok(false) => return Ok(false),
+                Err(error) => Err(error),
+            }
+        };
+        out.record(position, bytes.len(), key, added)?;
+        Ok(true)
+    }
+
     pub fn push(&mut self, position: usize, bytes: &[u8], out: &mut Completion) -> Result<()> {
         let slot = usize::from(bytes.len() >= 32768);
         if let Some((key, previous)) = &self.recent[slot] {
             if previous == bytes && key.present(self.dir) == Ok(true) {
                 return out.record(position, bytes.len(), *key, Ok(0));
             }
-        }
-        if let Some(first) = self.first.take() {
-            self.submit(first)?;
         }
         // Apply backpressure before copying. At most two requests per worker
         // can be outstanding, including any replies waiting to be consumed.
@@ -179,31 +203,18 @@ impl Writer {
             .map_err(|_| c"Out of memory")?;
         owned.extend_from_slice(bytes);
         if self.workers.len() == 1 {
-            let key = Key::hash(bytes);
-            let added = self.local.write(self.dir, key, bytes);
-            out.record(position, bytes.len(), key, added)?;
-            self.recent[slot] = Some((key, owned));
+            self.try_inline(position, bytes, true, out)?;
+            self.recent[slot] = Some((out.key, owned));
             return Ok(());
         }
-        let input = Input {
+        self.submit(Input {
             position,
             bytes: owned,
-        };
-        if self.order.is_empty() && bytes.len() <= SMALL {
-            // A lone small object or view needs no background thread.
-            self.first = Some(input);
-            Ok(())
-        } else {
-            self.submit(input)
-        }
+        })
     }
 
     pub fn drain(&mut self, out: &mut Completion) -> Result<()> {
-        if let Some(input) = self.first.take() {
-            let key = Key::hash(&input.bytes);
-            let added = self.local.write(self.dir, key, &input.bytes);
-            out.record(input.position, input.bytes.len(), key, added)?;
-        } else if !self.order.is_empty() {
+        if !self.order.is_empty() {
             self.receive(out)?;
         }
         Ok(())
