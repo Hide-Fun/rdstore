@@ -4,6 +4,8 @@
 #include <string.h>
 #include <stdint.h>
 
+enum { PREFIX = 4096 };
+
 typedef struct {
     void *data;
     Emit emit;
@@ -13,6 +15,7 @@ typedef struct {
     Reuse *reuse;
     Chunker *chunks;
     R_xlen_t emitted;
+    unsigned char prefix[PREFIX];
 } Writer;
 
 // Keep the fixed pieces used by the session cache independent of the
@@ -410,8 +413,12 @@ static void put_bytes(R_outpstream_t out, void *src, int n) {
     int capacity = large ? BLOCK : LARGE;
     // Keep the last 16 bytes available even across a metadata boundary.
     int slack = !large && r ? 16 : 0;
-    if (!s->buffer[large]) {
+    // Grow only when the prefix is full. This is a storage boundary,
+    // never a frame boundary, even if one write crosses it.
+    if (!s->buffer[large] ||
+        (s->buffer[large] == s->prefix && n > PREFIX - s->pos)) {
         SEXP buf = PROTECT(Rf_allocVector(RAWSXP, capacity + slack));
+        if (s->pos) memcpy(RAW(buf), s->buffer[large], s->pos);
         SET_VECTOR_ELT(s->holder, large, buf);
         s->buffer[large] = RAW(buf);
         UNPROTECT(1);
@@ -440,12 +447,17 @@ void rd_serialize(SEXP x, void *data, Emit emit, Reuse *reuse, int content) {
                       .holder = PROTECT(content ? Rf_allocVector(VECSXP, 1) : R_NilValue)};
     Writer s = {.reuse = reuse, .data = data, .emit = emit, .chunks = content ? &chunks : NULL,
                 .holder = PROTECT(Rf_allocVector(VECSXP, reuse ? 3 : 2))};
+    // Cache markers need the full metadata buffer and its extra slack.
+    if (!reuse) s.buffer[0] = s.prefix;
     struct R_outpstream_st out;
     R_InitOutPStream(&out, &s, R_pstream_xdr_format, 3, put_char, put_bytes,
                      NULL, R_NilValue);
     R_Serialize(x, &out);
     if (reuse && reuse->next != reuse->count)
         Rf_error("Missing serialization marker");
+    // A single partial frame has no boundary to choose. Send it straight
+    // to the codec without allocating a second 32 KiB window.
+    if (!reuse && !s.emitted) s.chunks = NULL;
     flush_block(&s);
     if (s.chunks) rd_finish(s.chunks);
     UNPROTECT(2);
@@ -541,6 +553,7 @@ static SEXP native_available(void) {
 }
 
 static const R_CallMethodDef calls[] = {
+    {"publish_file", (DL_FUNC)&publish_file, 3},
     {"stream_write", (DL_FUNC)&stream_write, 5},
     {"stream_read", (DL_FUNC)&stream_read, 3},
     {"native_available", (DL_FUNC)&native_available, 0},

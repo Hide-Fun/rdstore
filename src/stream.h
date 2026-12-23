@@ -70,6 +70,12 @@ void rd_append(Chunker *c, const unsigned char *p, int n, int large, Leaf *match
 void rd_finish(Chunker *c);
 void rd_serialize(SEXP x, void *data, Emit emit, Reuse *reuse, int content);
 SEXP rd_unserialize(void *data, Fetch fetch);
+SEXP publish_file(SEXP parent, SEXP name, SEXP bytes);
+
+#if defined(RDSTORE_NATIVE) || defined(__APPLE__)
+const char *rd_publish(int dir, const char *name, const unsigned char *data,
+                       size_t n, int *created);
+#endif
 
 #ifdef RDSTORE_NATIVE
 typedef struct Store Store;

@@ -263,6 +263,9 @@ writes of at least 32 KiB use blocks up to 1 MiB. Other runs use blocks up
 to 32 KiB. Each block in `blocks/` is named by the BLAKE3 hash of its raw
 bytes. Only new blocks are compressed with Zstandard. The index in
 `snapshots/` is published last. An existing snapshot ID cannot be replaced.
+On macOS the writer uses an exclusive rename where supported. Otherwise
+it publishes completed files with hard links. Both paths preserve the
+same v1 files and block sharing, even for one-block snapshots.
 
 Native workers can process two blocks of up to 64 KiB per request.
 Each block still has its own hash, Zstandard frame and file. Parallel reads
@@ -284,6 +287,32 @@ Garbage collection and power-loss recovery are not implemented. Every save
 scans the entire object. Insertions and widespread changes can limit reuse.
 
 ## Example timings
+
+### Small objects
+
+Run `Rscript --vanilla inst/compare-small.R 51` to compare the defaults
+with no views. Each trial changes one value, saves the same input to a
+new RDS file, a new store and an existing store, then measures a second
+save to the existing store under a new ID. The script alternates the order
+of the three destinations. It checks restoration and block counts outside
+the timed intervals.
+
+Median milliseconds over 51 trials on Apple Silicon, macOS, R 4.6.0 and
+Zstandard 1.5.7. The rdstore columns show `121604b` → the small-object
+optimization, measured in separate processes. The `saveRDS()` column
+comes from the latter process. The OS file cache was uncontrolled.
+
+| Input | Default `saveRDS()` | New store | Existing, one change | Existing, unchanged |
+| --- | ---: | ---: | ---: | ---: |
+| One integer | 0.120 | 2.448 → 0.765 | 1.709 → 0.481 | 1.181 → 0.293 |
+| `mtcars` | 0.226 | 2.396 → 0.718 | 1.668 → 0.444 | 1.161 → 0.254 |
+| 2,048 random doubles | 0.472 | 2.547 → 0.888 | 1.840 → 0.617 | 1.173 → 0.273 |
+
+An unchanged save adds only the index. A change here adds one block and
+the index. A new store also needs directories and a policy marker. These
+filesystem costs can dominate the time for tiny objects.
+
+### Model with a 16 MiB matrix
 
 Run `Rscript --vanilla inst/compare.R 5` after installing the package.
 An optional second argument selects the worker setting. The script prints

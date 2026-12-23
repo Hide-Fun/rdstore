@@ -12,36 +12,46 @@ codec_threads <- function() {
 }
 
 index_path <- function(store, id) {
-    stopifnot(is.character(store), length(store) == 1L, !is.na(store), nzchar(store),
-              is.character(id), length(id) == 1L, !is.na(id),
-              grepl("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$", id))
-    file.path(store, "snapshots", paste0(id, ".rds"))
+  if (!is.character(store) || length(store) != 1L || is.na(store) || !nzchar(store)) {
+    stop("Invalid store path")
+  }
+  # Check the length separately. Compiling a bounded repetition on every
+  # call can cost more than saving a small object.
+  if (!is.character(id) || length(id) != 1L || is.na(id) ||
+      nchar(id, type = "bytes") > 100L ||
+      !grepl("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$", id, useBytes = TRUE)) {
+    stop("Invalid snapshot ID")
+  }
+  file.path(store, "snapshots", paste0(id, ".rds"))
 }
 
-# A hard link publishes a complete file without replacing another writer's file.
+# Publish only complete files. A competing writer may win for a shared
+# block or marker, but a snapshot ID is always exclusive.
 publish <- function(path, bytes, shared = FALSE) {
-    tmp <- tempfile(tmpdir = dirname(path))
-    on.exit(unlink(tmp))
+  parent <- path.expand(dirname(path))
+  created <- .Call(publish_file, parent, basename(path), bytes)
+  if (is.null(created)) {
+    tmp <- tempfile(tmpdir = parent)
+    on.exit(unlink(tmp, expand = FALSE))
     writeBin(bytes, tmp)
     if (file.size(tmp) != length(bytes)) stop("Incomplete write")
-    if (!suppressWarnings(file.link(tmp, path))) {
-        if (!shared || !file.exists(path)) stop("Cannot publish ", path)
-        return(FALSE)
-    }
-    TRUE
+    created <- suppressWarnings(file.link(tmp, path))
+  }
+  if (!created && (!shared || !file.exists(path))) stop("Cannot publish ", path)
+  created
 }
 
 session_cache <- new.env(parent = emptyenv())
 
-ensure_directory <- function(path) {
-  if (!dir.exists(path) && !dir.create(path, recursive = TRUE) && !dir.exists(path)) {
+create_directory <- function(path, recursive = FALSE) {
+  if (!dir.create(path, showWarnings = FALSE, recursive = recursive) && !dir.exists(path)) {
     stop("Cannot create ", path)
   }
 }
 
 # Old stores have a snapshots directory but no boundary marker. Publish
 # the marker before creating that directory when initializing a new store.
-prepare_store <- function(store) {
+prepare_store <- function(store, blocks) {
   mode <- getOption("rdstore.chunking", "auto")
   if (!is.character(mode) || length(mode) != 1L ||
       !mode %in% c("auto", "fixed", "content")) {
@@ -49,18 +59,21 @@ prepare_store <- function(store) {
   }
   marker <- file.path(store, ".rdstore-content-v1")
   snapshots <- file.path(store, "snapshots")
-  ensure_directory(file.path(store, "blocks"))
-  if (!dir.exists(snapshots) && mode != "fixed" && !file.exists(marker)) {
-    publish(marker, raw(), shared = TRUE)
+  if (!dir.exists(blocks)) create_directory(blocks, recursive = TRUE)
+  if (!dir.exists(snapshots)) {
+    if (mode != "fixed" && !file.exists(marker)) {
+      publish(marker, raw(), shared = TRUE)
+    }
+    create_directory(snapshots)
+    return(mode != "fixed")
   }
-  ensure_directory(snapshots)
   if (mode == "auto") file.exists(marker) else mode == "content"
 }
 
 rd_save <- function(x, store, id, views = list()) {
     path <- index_path(store, id)
     if (file.exists(path)) stop("Snapshot already exists")
-    stopifnot(is.list(views))
+    if (!is.list(views)) stop("views must be a list")
     if (length(views)) {
         nm <- names(views)
         stopifnot(!is.null(nm), !anyNA(nm), all(nzchar(nm)), !anyDuplicated(nm),
@@ -70,7 +83,7 @@ rd_save <- function(x, store, id, views = list()) {
     force(x)
     values <- lapply(views, function(f) f(x))
     blocks <- file.path(store, "blocks")
-    content <- prepare_store(store)
+    content <- prepare_store(store, blocks)
     added <- reused <- count <- 0
     reuse <- threads > 0L && isTRUE(getOption("rdstore.reuse", FALSE))
     entry <- if (reuse) session_cache$entry

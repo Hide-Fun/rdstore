@@ -5,7 +5,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -26,39 +25,6 @@ void free_codec(Codec *c) {
     ZSTD_freeDCtx(c->decoder);
 }
 
-// Write a private temporary file in blocks/, then atomically publish without
-// replacing an existing block. Never leave an open file on an error path.
-static const char *publish(int dir, Block *b, unsigned char *data, size_t n) {
-    char tmp[96];
-    int fd = -1;
-    for (int k = 0; k < 100; k++) {
-        snprintf(tmp, sizeof(tmp), ".rdstore-%ld-%.16s-%d", (long)getpid(), b->key, k);
-        fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-        if (fd >= 0 || errno != EEXIST) break;
-    }
-    if (fd < 0) return "Cannot create temporary block";
-    size_t pos = 0;
-    while (pos < n) {
-        ssize_t k = write(fd, data + pos, n - pos);
-        if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) break;
-        pos += (size_t)k;
-    }
-    struct stat info;
-    int complete = pos == n && fstat(fd, &info) == 0 && info.st_size == (off_t)n;
-    const char *error = NULL;
-    if (close(fd) != 0 || !complete) {
-        error = "Incomplete write";
-    } else if (linkat(dir, tmp, dir, b->key, 0) == 0) {
-        b->added = n;
-    } else if (errno != EEXIST || fstatat(dir, b->key, &info, 0) != 0 ||
-               !S_ISREG(info.st_mode)) {
-        error = "Cannot publish block";
-    }
-    if (unlinkat(dir, tmp, 0) != 0) return "Cannot remove temporary block";
-    return error;
-}
-
 const char *save_block(Codec *c, Block *b) {
     struct stat info;
     b->added = 0;
@@ -73,7 +39,10 @@ const char *save_block(Codec *c, Block *b) {
     size_t n = ZSTD_compressCCtx(c->encoder, c->compressed.data, bound,
                                  b->raw.data, b->size, 3);
     if (ZSTD_isError(n)) return "Cannot compress block";
-    return publish(c->dir, b, c->compressed.data, n);
+    int created;
+    const char *error = rd_publish(c->dir, b->key, c->compressed.data, n, &created);
+    if (created) b->added = n;
+    return error;
 }
 
 // A zero result size defers an unexpected large frame to the single-block
