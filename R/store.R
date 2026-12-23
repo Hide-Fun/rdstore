@@ -33,6 +33,30 @@ publish <- function(path, bytes, shared = FALSE) {
 
 session_cache <- new.env(parent = emptyenv())
 
+ensure_directory <- function(path) {
+  if (!dir.exists(path) && !dir.create(path, recursive = TRUE) && !dir.exists(path)) {
+    stop("Cannot create ", path)
+  }
+}
+
+# Old stores have a snapshots directory but no boundary marker. Publish
+# the marker before creating that directory when initializing a new store.
+prepare_store <- function(store) {
+  mode <- getOption("rdstore.chunking", "auto")
+  if (!is.character(mode) || length(mode) != 1L ||
+      !mode %in% c("auto", "fixed", "content")) {
+    stop("rdstore.chunking must be 'auto', 'fixed' or 'content'")
+  }
+  marker <- file.path(store, ".rdstore-content-v1")
+  snapshots <- file.path(store, "snapshots")
+  ensure_directory(file.path(store, "blocks"))
+  if (!dir.exists(snapshots) && mode != "fixed" && !file.exists(marker)) {
+    publish(marker, raw(), shared = TRUE)
+  }
+  ensure_directory(snapshots)
+  if (mode == "auto") file.exists(marker) else mode == "content"
+}
+
 rd_save <- function(x, store, id, views = list()) {
     path <- index_path(store, id)
     if (file.exists(path)) stop("Snapshot already exists")
@@ -46,16 +70,14 @@ rd_save <- function(x, store, id, views = list()) {
     force(x)
     values <- lapply(views, function(f) f(x))
     blocks <- file.path(store, "blocks")
-    for (d in c(blocks, dirname(path)))
-        if (!dir.exists(d) && !dir.create(d, recursive = TRUE) && !dir.exists(d))
-            stop("Cannot create ", d)
+    content <- prepare_store(store)
     added <- reused <- count <- 0
     reuse <- threads > 0L && isTRUE(getOption("rdstore.reuse", FALSE))
     entry <- if (reuse) session_cache$entry
     if (reuse && is.null(entry)) entry <- list()
     encode <- function(object, cache = NULL) {
         if (threads > 0L) {
-            result <- .Call(stream_write, object, path.expand(blocks), threads, cache)
+            result <- .Call(stream_write, object, path.expand(blocks), threads, cache, content)
             if (!is.null(cache)) entry <<- result$cache
             count <<- count + result$new_blocks
             added <<- added + result$added_bytes
@@ -91,7 +113,7 @@ rd_save <- function(x, store, id, views = list()) {
             reused <<- reused + length(b)
             invisible(NULL)
         }
-        .Call(stream_write, object, emit, threads, NULL)
+        .Call(stream_write, object, emit, threads, NULL, content)
         ids[seq_len(i)]
     }
     idx <- list(version = 1L, full = encode(x, entry), views = lapply(values, encode))

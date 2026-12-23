@@ -80,7 +80,7 @@ static int valid_header(const unsigned char *h, const Leaf *leaf) {
 // A sample can select a candidate after reordering. The writer still
 // compares every byte before reusing any key, even for the same R object.
 static int match_layout(Leaf *leaf, SEXP entry, int sample) {
-    if (TYPEOF(entry) != VECSXP || XLENGTH(entry) != 4) return 0;
+    if (entry == R_NilValue) return 0;
     SEXP parts = VECTOR_ELT(entry, 0);
     SEXP keys = VECTOR_ELT(entry, 1);
     SEXP header = VECTOR_ELT(entry, 2);
@@ -89,14 +89,14 @@ static int match_layout(Leaf *leaf, SEXP entry, int sample) {
     if (TYPEOF(header) != RAWSXP || XLENGTH(header) != 8 ||
         TYPEOF(offset) != INTSXP || XLENGTH(offset) != 1 ||
         TYPEOF(parts) != VECSXP || TYPEOF(keys) != STRSXP ||
-        XLENGTH(parts) != XLENGTH(keys) || !XLENGTH(keys) ||
-        XLENGTH(keys) > MAX_MIB * BLOCK / unit) return 0;
+        !XLENGTH(parts) || XLENGTH(parts) > MAX_MIB * BLOCK / unit ||
+        (XLENGTH(entry) == 4 && XLENGTH(parts) != XLENGTH(keys))) return 0;
     const unsigned char *h = RAW(header);
     if (!valid_header(h, leaf)) return 0;
     int head = INTEGER_ELT(offset, 0);
     if (head < 0 || head >= LARGE || (unit == BLOCK && head)) return 0;
     int body = 0;
-    for (int i = 0; i < LENGTH(keys); i++) {
+    for (int i = 0; i < LENGTH(parts); i++) {
         SEXP part = VECTOR_ELT(parts, i);
         if (TYPEOF(part) != RAWSXP) return 0;
         if (unit == LARGE) {
@@ -105,7 +105,7 @@ static int match_layout(Leaf *leaf, SEXP entry, int sample) {
             body += LARGE;
         } else {
             if (!XLENGTH(part) || XLENGTH(part) > BLOCK || XLENGTH(part) % leaf->width ||
-                (i + 1 < LENGTH(keys) && LENGTH(part) != BLOCK)) return 0;
+                (i + 1 < LENGTH(parts) && LENGTH(part) != BLOCK)) return 0;
             body += LENGTH(part);
         }
         if (i == 0 && sample) {
@@ -239,6 +239,27 @@ static SEXP prepare(SEXP x, SEXP cache, Store *store, Reuse *r, int depth) {
     return pair;
 }
 
+// Only the content layout has a fifth field mapping payload offsets to
+// physical keys. Changing layouts starts a fresh cache for the next save.
+static int compatible(SEXP cache, int content) {
+    for (R_xlen_t i = 0; i < XLENGTH(cache); i++) {
+        SEXP entry = VECTOR_ELT(cache, i);
+        if (entry == R_NilValue) continue;
+        if (TYPEOF(entry) != VECSXP || XLENGTH(entry) != 4 + content) return 0;
+        if (!content) continue;
+        SEXP keys = VECTOR_ELT(entry, 1);
+        SEXP bounds = VECTOR_ELT(entry, 4);
+        if (TYPEOF(keys) != STRSXP || TYPEOF(bounds) != INTSXP ||
+            XLENGTH(bounds) != XLENGTH(keys) + 1 ||
+            XLENGTH(keys) > MAX_MIB * BLOCK / (LARGE / 2) + 4) return 0;
+        const int *offsets = INTEGER_RO(bounds);
+        if (offsets[0] < 0 || offsets[LENGTH(keys)] > 2 * MAX_MIB * BLOCK + 1) return 0;
+        for (int k = 1; k < LENGTH(bounds); k++)
+            if (offsets[k] / 2 <= offsets[k - 1] / 2) return 0;
+    }
+    return 1;
+}
+
 SEXP rd_prepare(SEXP x, SEXP cache, Store *store, Reuse *r) {
     if (TYPEOF(cache) != VECSXP || !binary64()) return x;
     SEXP option = Rf_GetOption1(Rf_install("rdstore.reuse_mib"));
@@ -255,7 +276,10 @@ SEXP rd_prepare(SEXP x, SEXP cache, Store *store, Reuse *r) {
     r->remaining = mib * BLOCK;
     r->leaves = (Leaf *)R_alloc(mib, sizeof(Leaf));
     memset(r->leaves, 0, mib * sizeof(Leaf));
-    return prepare(x, cache, store, r, 0);
+    SEXP prior = PROTECT(compatible(cache, r->content) ? cache : Rf_allocVector(VECSXP, 0));
+    SEXP proxy = prepare(x, prior, store, r, 0);
+    UNPROTECT(1);
+    return proxy;
 }
 
 SEXP rd_cache(Reuse *r, SEXP ids) {
@@ -272,12 +296,21 @@ SEXP rd_cache(Reuse *r, SEXP ids) {
                 continue;
             if (!n || leaf->bytes - leaf->head - leaf->body != leaf->tail) continue;
         }
-        if (n < 0 || !valid_header(leaf->header, leaf) ||
-            leaf->start + n > XLENGTH(ids)) continue;
-        SEXP entry = PROTECT(Rf_allocVector(VECSXP, 4));
-        SEXP keys = PROTECT(Rf_allocVector(STRSXP, n));
-        for (int k = 0; k < n; k++)
-            SET_STRING_ELT(keys, k, STRING_ELT(ids, leaf->start + k));
+        int count = r->content ? leaf->cuts.count : n;
+        R_xlen_t start = r->content ? leaf->cuts.first : leaf->start;
+        if (count < 0 || !valid_header(leaf->header, leaf) ||
+            start + count > XLENGTH(ids)) continue;
+        SEXP entry = PROTECT(Rf_allocVector(VECSXP, r->content ? 5 : 4));
+        SEXP keys = PROTECT(Rf_allocVector(STRSXP, count));
+        for (int k = 0; k < count; k++)
+            SET_STRING_ELT(keys, k, STRING_ELT(ids, start + k));
+        if (r->content) {
+            SEXP bounds = PROTECT(Rf_allocVector(INTSXP, count + 1));
+            if (count) memcpy(INTEGER(bounds), leaf->cuts.offsets, (count + 1) * sizeof(int));
+            else INTEGER(bounds)[0] = 0;
+            SET_VECTOR_ELT(entry, 4, bounds);
+            UNPROTECT(1);
+        }
         SET_VECTOR_ELT(entry, 0, text ? leaf->parts : Rf_lengthgets(leaf->parts, n));
         SET_VECTOR_ELT(entry, 1, keys);
         SET_VECTOR_ELT(entry, 2, Rf_allocVector(RAWSXP, 8));

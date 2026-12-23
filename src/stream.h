@@ -12,9 +12,19 @@ enum { BLOCK = 1048576, LARGE = 32768 };
 typedef void (*Emit)(void *data, const unsigned char *bytes, int n, SEXP key);
 typedef const unsigned char *(*Fetch)(void *data, int *n);
 
+// Content blocks may cross the fixed-size pieces of a session cache.
+// Record only blocks lying wholly within a single cached payload.
+typedef struct {
+    R_xlen_t begin, first;
+    int *offsets;
+    int count, capacity;
+    int shift; // Add to a position in an unchanged group to locate its old bytes.
+} Cuts;
+
 // Positions are in the complete stream, including reused blocks.
 typedef struct {
     SEXP value, marker, entry, parts;
+    Cuts cuts;
     R_xlen_t start;
     int width, bytes, head, body, tail;
     int string_keys; // Character groups and v1 blocks have different boundaries.
@@ -39,12 +49,26 @@ static inline const unsigned char *rd_data(const Leaf *leaf) {
 enum { DEFAULT_MIB = 64, MAX_MIB = 256, MAX_DEPTH = 32 };
 typedef struct {
     Leaf *leaves, *capture;
-    int count, next, remaining;
+    int count, next, remaining, content;
     SEXP staged;
     int string_prefix;
 } Reuse;
 
-void rd_serialize(SEXP x, void *data, Emit emit, Reuse *reuse);
+typedef struct {
+    Emit emit;
+    void *data;
+    Reuse *reuse;
+    SEXP holder;
+    unsigned char *buffer;
+    int size, capacity, large, current, pending, shift;
+    R_xlen_t total, blocks, known;
+    Leaf *match;
+} Chunker;
+
+int rd_group_bytes(SEXP group);
+void rd_append(Chunker *c, const unsigned char *p, int n, int large, Leaf *match);
+void rd_finish(Chunker *c);
+void rd_serialize(SEXP x, void *data, Emit emit, Reuse *reuse, int content);
 SEXP rd_unserialize(void *data, Fetch fetch);
 
 #ifdef RDSTORE_NATIVE
@@ -53,6 +77,6 @@ int rd_available(Store *s, SEXP keys);
 int rd_strings(Leaf *leaf, SEXP x, SEXP cache, Store *store, Reuse *r);
 SEXP rd_prepare(SEXP x, SEXP cache, Store *store, Reuse *r);
 SEXP rd_cache(Reuse *r, SEXP ids);
-SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache);
+SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache, int content);
 #endif
 #endif

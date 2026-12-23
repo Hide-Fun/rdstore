@@ -22,6 +22,22 @@ enables native block processing if \code{pkg-config} finds \code{libzstd}
 1.4 or later and the compiler can link it. Otherwise the package uses \pkg{digest} and R's built-in
 Zstandard functions.
 
+The default \code{options(rdstore.chunking = "auto")} selects
+content-defined boundaries for new stores. The writer uses the serialized
+bytes to find matching boundaries after insertions and deletions, for
+the full object and each view. This works without the session cache.
+It can increase CPU time and index size. The distance to a matching
+boundary depends on the input.
+
+New content-defined stores contain an empty \file{.rdstore-content-v1}
+marker. Keep it when copying a store. Existing stores with a
+\file{snapshots/} directory and no marker retain fixed boundaries.
+Set \code{rdstore.chunking} to \code{"content"} or \code{"fixed"} to
+choose a policy at creation or override an existing store's policy
+while the option is set. Switching policies can reduce sharing on the
+first save. Existing snapshots are untouched and both layouts use
+the same reader.
+
 Set \code{options(rdstore.threads = n)} to select block processing.
 Use 0 for the R backend, 1 for native processing on the calling thread,
 or 2 through 8 to limit the number of background workers per operation

@@ -1,5 +1,17 @@
-#ifdef RDSTORE_NATIVE
 #include "stream.h"
+
+int rd_group_bytes(SEXP group) {
+    int size = LENGTH(VECTOR_ELT(group, 1));
+    SEXP spans = VECTOR_ELT(group, 2);
+    if (spans != R_NilValue) {
+        SEXP strings = VECTOR_ELT(group, 0);
+        for (int j = 1; j < LENGTH(spans); j += 2)
+            size += LENGTH(STRING_ELT(strings, INTEGER_ELT(spans, j)));
+    }
+    return size;
+}
+
+#ifdef RDSTORE_NATIVE
 #include <string.h>
 
 // STRSXP elements are immutable CHARSXPs. Keep a separate, attribute-free
@@ -100,17 +112,6 @@ static SEXP new_group(const SEXP *src, int n, int limit, Reuse *r) {
     return group;
 }
 
-static int group_bytes(SEXP group) {
-    int size = LENGTH(VECTOR_ELT(group, 1));
-    SEXP spans = VECTOR_ELT(group, 2);
-    if (spans != R_NilValue) {
-        SEXP strings = VECTOR_ELT(group, 0);
-        for (int j = 1; j < LENGTH(spans); j += 2)
-            size += LENGTH(STRING_ELT(strings, INTEGER_ELT(spans, j)));
-    }
-    return size;
-}
-
 static SEXP previous_group(SEXP old, int i, const SEXP *src, int n) {
     if (old == R_NilValue || i >= XLENGTH(old)) return R_NilValue;
     SEXP group = VECTOR_ELT(old, i);
@@ -123,7 +124,7 @@ static SEXP previous_group(SEXP old, int i, const SEXP *src, int n) {
 static SEXP string_entry(SEXP cache, int pos) {
     if (pos >= XLENGTH(cache)) return R_NilValue;
     SEXP entry = VECTOR_ELT(cache, pos);
-    if (TYPEOF(entry) != VECSXP || XLENGTH(entry) != 4) return R_NilValue;
+    if (entry == R_NilValue) return R_NilValue;
     SEXP header = VECTOR_ELT(entry, 2);
     if (TYPEOF(header) != RAWSXP || XLENGTH(header) != 8 || RAW(header)[3] != STRSXP)
         return R_NilValue;
@@ -173,7 +174,7 @@ int rd_strings(Leaf *leaf, SEXP x, SEXP cache, Store *store, Reuse *r) {
         SEXP group = previous_group(old, i, src + start, count);
         if (group != R_NilValue) {
             matched = 1;
-            size += group_bytes(group);
+            size += rd_group_bytes(group);
         } else {
             size += 8 * count;
             for (int j = start; j < start + count; j++) {
@@ -201,7 +202,7 @@ int rd_strings(Leaf *leaf, SEXP x, SEXP cache, Store *store, Reuse *r) {
             return 0;
         }
         SET_VECTOR_ELT(parts, i, group);
-        staged += group_bytes(group);
+        staged += rd_group_bytes(group);
     }
     if (staged != size) {
         UNPROTECT(1);

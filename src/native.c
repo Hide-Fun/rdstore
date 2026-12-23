@@ -33,7 +33,7 @@ typedef struct {
 struct Store {
     SEXP x, ids, cache;
     const char *path;
-    int dir, threads, cursor;
+    int dir, threads, cursor, content;
     Slot slots[MAX_WORKERS];
     R_xlen_t i, scheduled;
     // Writer state.
@@ -361,19 +361,26 @@ static SEXP run(void *data) {
         return x;
     }
     PROTECT_WITH_INDEX(s->ids = Rf_allocVector(STRSXP, 64), &s->index);
-    Reuse r = {0};
+    Reuse r = {.content = s->content};
     // Root staged blocks until all workers have supplied their v1 keys.
     r.staged = PROTECT(s->cache == R_NilValue ? R_NilValue : Rf_allocVector(VECSXP, MAX_MIB));
     SEXP proxy = PROTECT(rd_prepare(s->x, s->cache, s, &r));
     for (int i = 0; i < r.count; i++) {
         Leaf *leaf = &r.leaves[i];
+        if (s->content) {
+            // At most two blocks per 32 KiB, including the short headers
+            // between consecutive long strings, plus the ends of the run.
+            Cuts *cuts = &leaf->cuts;
+            cuts->capacity = leaf->bytes / (LARGE / 2) + 4;
+            cuts->offsets = (int *)R_alloc(cuts->capacity + 1, sizeof(int));
+        }
         if (TYPEOF(leaf->value) == STRSXP) continue;
         int unit = rd_unit(leaf);
         int n = (leaf->bytes + unit - 1) / unit;
         leaf->parts = Rf_allocVector(VECSXP, n);
         SET_VECTOR_ELT(r.staged, i, leaf->parts);
     }
-    rd_serialize(proxy, s, emit, r.count ? &r : NULL);
+    rd_serialize(proxy, s, emit, r.count ? &r : NULL, s->content);
     dispatch_write(s, s->i > 1);
     for (int k = 0; k < s->threads; k++) finish_write(s, &s->slots[k]);
     const char *names[] = {"ids", "new_blocks", "added_bytes", "reused_raw_bytes", "cache", ""};
@@ -387,13 +394,14 @@ static SEXP run(void *data) {
     return result;
 }
 
-SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache) {
+SEXP rd_process(SEXP x, SEXP ids, SEXP path, SEXP threads, SEXP cache, int content) {
     if (XLENGTH(path) != 1 || STRING_ELT(path, 0) == NA_STRING)
         Rf_error("Invalid block directory");
     if (ids != R_NilValue && TYPEOF(ids) != STRSXP) Rf_error("Invalid block IDs");
     int count = Rf_asInteger(threads);
     if (count < 1 || count > MAX_WORKERS) Rf_error("Invalid worker count");
-    Store s = {.x = x, .cache = cache, .ids = ids, .path = Rf_translateChar(STRING_ELT(path, 0)),
+    Store s = {.x = x, .cache = cache, .content = content, .ids = ids,
+               .path = Rf_translateChar(STRING_ELT(path, 0)),
                .dir = -1, .threads = count};
     return R_ExecWithCleanup(run, &s, cleanup, &s);
 }

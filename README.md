@@ -44,6 +44,42 @@ their compression contexts and buffers. The calling thread handles all R
 objects, view functions, serialization and index ordering. Consider one
 worker when running many R processes concurrently.
 
+## Block boundaries after insertions and deletions
+
+New stores use **content-defined chunking** by default. After a string
+grows, a row is inserted or a label changes length, the writer can find
+the same boundary in the unchanged suffix and share the blocks that
+follow. This works on the serialized bytes of the full object and each
+view, across R sessions and on both backends. It does not require
+`rdstore.reuse`.
+
+| `rdstore.chunking` option | Saves |
+| --- | --- |
+| `"auto"` (default) | Use the store's original policy. Older stores keep fixed boundaries. |
+| `"content"` | Choose boundaries from the bytes in each run. |
+| `"fixed"` | Use the original fixed block sizes. |
+
+```r
+options(rdstore.chunking = "content")
+rd_save(fit, store, "next", views)
+options(rdstore.chunking = "auto")
+```
+
+Creating a store with `"fixed"` makes fixed boundaries its default. New
+content-defined stores have an empty file named `.rdstore-content-v1`.
+Include it when copying the store. An existing `snapshots/` directory
+without this marker selects fixed boundaries in automatic mode.
+An override on an existing store applies while the option is set. It
+does not rewrite snapshots or change the store's default. Both layouts
+use v1 indexes and can coexist. Reading needs no option or marker.
+
+The writer scores candidate positions in the second half of a 32 KiB
+or 1 MiB window. The last block in a run can be shorter. The score only
+selects boundaries. BLAKE3 still identifies each block. Resynchronization
+distance depends on the data and the size of the edit. Boundary selection
+can cost CPU time and produce more index entries. The first save after
+switching layouts may share few blocks with earlier snapshots.
+
 ## Reusing unchanged arrays
 
 For repeated saves in one R session with the native backend, enable
@@ -88,10 +124,11 @@ attributes as usual. Replacing a nested attribute on a cache miss can require
 a temporary copy of the containing atomic vector. Views are always recomputed
 and saved independently.
 
-Logical, integer and raw values share 32 KiB blocks with metadata. Only
-complete interior blocks can reuse keys. A change in the length of preceding
-metadata can shift all their boundaries and require re-encoding. Double and
-complex values use separately aligned runs of blocks up to 1 MiB.
+Logical, integer and raw values share blocks of up to 32 KiB with metadata.
+Double and complex values use separately aligned runs of blocks up to 1 MiB.
+The session cache only reuses a key when the data and the range used to
+choose the boundary match. A shifted payload may require re-encoding even
+when the resulting blocks are already on disk.
 
 For fixed-width values, the first save creates private copies of the blocks.
 Later saves compare the current bytes with those copies, even if a column was changed
@@ -123,8 +160,11 @@ The cache compares all elements in groups of 4,096 using private copies
 of the references. Replacing an element in place or changing its encoding
 invalidates its group. R serializes new groups, and unchanged groups reuse
 their records. Strings of at least 32 KiB supply their bytes directly.
-Changing a string's byte length can shift subsequent block boundaries,
-requiring new hashes and writes even for unchanged groups.
+A length change can require new hashes for subsequent groups. Fixed
+boundaries can shift for the rest of the run. Content-defined boundaries
+allow the writer to resume sharing once the boundaries line up again.
+
+The timing and memory tables below were measured with fixed boundaries.
 
 ### Repeated saves of double matrices
 
@@ -270,8 +310,8 @@ can differ.
 Run `Rscript --vanilla tests/roundtrip.R` to check cross-backend reuse,
 snapshot and view restoration, shared and cyclic references, and rejection
 of missing, damaged or excessive data. Run `tests/reuse.R`, `tests/counts.R`
-and `tests/strings.R` with the same command for cache, count matrix and
-character vector tests.
+`tests/strings.R` and `tests/chunking.R` with the same command for cache,
+count matrix, character vector and boundary tests.
 
 ## License
 
