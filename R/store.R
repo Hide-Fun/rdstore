@@ -20,13 +20,7 @@ index_path <- function(store, id) {
   if (!is.character(store) || length(store) != 1L || is.na(store) || !nzchar(store)) {
     stop("Invalid store path")
   }
-  # Check the length separately. Compiling a bounded repetition on every
-  # call can cost more than saving a small object.
-  if (!is.character(id) || length(id) != 1L || is.na(id) ||
-      nchar(id, type = "bytes") > 100L ||
-      !grepl("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$", id, useBytes = TRUE)) {
-    stop("Invalid snapshot ID")
-  }
+  if (!.Call(valid_snapshot_id, id)) stop("Invalid snapshot ID")
   file.path(store, "snapshots", paste0(id, ".rds"))
 }
 
@@ -180,9 +174,11 @@ rd_save <- function(x, store, id, views = list()) {
 }
 
 index <- function(store, id) {
-    idx <- readRDS(index_path(store, id))
-    if (!identical(idx$version, 1L)) stop("Unknown format")
-    idx
+  path <- index_path(store, id)
+  bytes <- .Call(index_bytes, path.expand(path))
+  idx <- if (is.null(bytes)) readRDS(path) else unserialize(bytes)
+  if (!identical(idx$version, 1L)) stop("Unknown format")
+  idx
 }
 
 rd_info <- function(store, id) {
@@ -211,7 +207,7 @@ rd_read <- function(store, id, view = NULL) {
         stopifnot(is.character(view), length(view) == 1L, view %in% names(idx$views))
         ids <- idx$views[[view]]
     }
-    stopifnot(length(ids) > 0L, all(grepl("^[0-9a-f]{64}$", ids)))
+    if (!.Call(valid_block_ids, ids)) stop("Invalid block ID")
     threads <- codec_threads()
     reader <- reader_backend(threads)
     if (reader != "r") {

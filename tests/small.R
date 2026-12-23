@@ -40,6 +40,34 @@ test_small <- function() {
     identical(small_index(longest), small_index("B")), identical(rd_read(path, longest), mtcars)
   )
 
+  # Replacing an index must be visible immediately, including when switching
+  # between compressed RDS and small or large uncompressed v1 files.
+  fixture <- file.path(snapshots, "fixture.rds")
+  idx <- small_index("B")
+  idx$views <- list(copy = idx$full)
+  saveRDS(idx, fixture)
+  stopifnot(
+    identical(rd_read(path, "fixture", "copy"), mtcars),
+    rd_info(path, "fixture")$view_bytes[["copy"]] == rd_info(path, "B")$full_bytes
+  )
+  idx$views <- setNames(rep(idx$views, 128L), paste0("v", seq_len(128L)))
+  saveRDS(idx, fixture, compress = FALSE)
+  stopifnot(file.size(fixture) > 8192, identical(rd_read(path, "fixture", "v128"), mtcars))
+  idx <- small_index("B")
+  idx$version <- 2L
+  saveRDS(idx, fixture, compress = FALSE)
+  stopifnot(failed(rd_read(path, "fixture")), failed(rd_info(path, "fixture")))
+  idx$version <- 1L
+  for (bad in list(
+    NULL, character(), NA_character_, strrep("a", 63), strrep("A", 64),
+    paste0("/", strrep("a", 63)), c(idx$full, strrep("f", 65))
+  )) {
+    idx$full <- bad
+    saveRDS(idx, fixture, compress = FALSE)
+    msg <- tryCatch(rd_read(path, "fixture"), error = conditionMessage)
+    stopifnot(identical(msg, "Invalid block ID"))
+  }
+
   # Reject duplicate IDs before forcing the input. The final publication
   # must also be exclusive if another writer wins during view evaluation.
   err <- tryCatch(rd_save(stop("forced"), path, "B"), error = conditionMessage)

@@ -569,6 +569,9 @@ static SEXP rust_available(void) {
 }
 
 static const R_CallMethodDef calls[] = {
+    {"index_bytes", (DL_FUNC)&index_bytes, 1},
+    {"valid_snapshot_id", (DL_FUNC)&valid_snapshot_id, 1},
+    {"valid_block_ids", (DL_FUNC)&valid_block_ids, 1},
     {"publish_file", (DL_FUNC)&publish_file, 3},
     {"stream_write", (DL_FUNC)&stream_write, 5},
     {"rust_write", (DL_FUNC)&rust_write, 5},
