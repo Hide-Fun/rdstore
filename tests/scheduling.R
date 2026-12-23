@@ -3,7 +3,8 @@ library(rdstore)
 # Exercise both sides of the small-stream probe, repeated metadata, a final
 # singleton, and transitions to large frames in either half of a request.
 test_scheduling <- function() {
-  old <- options(rdstore.threads = 0L, rdstore.reuse = FALSE)
+  old <- options(rdstore.threads = 0L, rdstore.reuse = FALSE, rdstore.reader = "auto")
+  rust <- .Call(getFromNamespace("rust_available", "rdstore"))
   root <- tempfile()
   on.exit({
     options(old)
@@ -36,6 +37,11 @@ test_scheduling <- function() {
     for (n in c(1L, 2L, 4L, 8L)) {
       options(rdstore.threads = n)
       stopifnot(identical(rd_read(original, id), value))
+      if (rust) {
+        options(rdstore.reader = "rust")
+        stopifnot(identical(rd_read(original, id), value))
+        options(rdstore.reader = "auto")
+      }
     }
     options(rdstore.threads = 4L)
     result <- rd_save(value, candidate, id, views)

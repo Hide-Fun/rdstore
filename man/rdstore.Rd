@@ -45,6 +45,18 @@ or 2 through 8 to limit the number of background workers per operation
 accesses R objects. Workers may complete out of order, but stored blocks
 are indexed in serialization order. Each read verifies blocks before use.
 
+The default \code{options(rdstore.reader = "auto")} uses C for native
+reads and R otherwise. The optional experimental Rust reader can be
+built on POSIX systems with the native dependencies and rustc 1.77 or
+later using \code{R CMD INSTALL --configure-args=--enable-rust .}.
+Set \code{options(rdstore.reader = "rust")} or
+\code{options(rdstore.reader = "c")} to require a specific reader.
+Both explicit settings require a positive worker count and raise an
+error if the selected reader is unavailable. The setting applies only
+to \code{rd_read()}, including named views. Both readers use the same
+v1 files. Rust-enabled builds can report a compiled-code warning for
+the Rust runtime's reference to \code{abort}.
+
 With the native backend, set \code{options(rdstore.reuse = TRUE)} before
 the first save to cache array blocks in this session (default off).
 Eligibility depends on the underlying storage type. Logical, integer,

@@ -2,6 +2,14 @@
 # Use the R backend if the system library is missing or targets a different
 # architecture from the compiler used by R.
 set -eu
+rust=no
+for arg in "$@"; do
+    case "$arg" in
+        --enable-rust|--enable-rust=yes) rust=yes ;;
+        --disable-rust|--enable-rust=no) rust=no ;;
+        --enable-rust=*) echo "rdstore: --enable-rust expects yes or no" >&2; exit 1 ;;
+    esac
+done
 cppflags=
 libs=
 if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists 'libzstd >= 1.4'; then
@@ -23,6 +31,35 @@ if test -n "$libs"; then
     echo "rdstore: native BLAKE3 and Zstandard"
 else
     echo "rdstore: using digest and R's Zstandard"
+fi
+if test "$rust" = yes; then
+    if test -z "$libs" || ! command -v rustc >/dev/null 2>&1; then
+        echo "rdstore: --enable-rust needs the native backend and rustc" >&2
+        exit 1
+    fi
+    # Build offline. Keep Rust runtime symbols private to this shared library.
+    echo "rdstore: building the experimental reader with $(rustc --version)"
+    rustc --edition=2021 --crate-name rdstore_reader --crate-type=staticlib \
+        -C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=unwind -C relocation-model=pic \
+        --print native-static-libs="$probe" src/rust/lib.rs -o src/librdstore_reader.a
+    system_libs=$(sed 's/^native-static-libs: *//' "$probe")
+    case "$(uname -s)" in
+        Darwin)
+            # The compiler driver already links libSystem.
+            system_libs=$(printf '%s\n' "$system_libs" | sed 's/-lSystem //g')
+            # Apple nm can misread embedded bitcode from a newer LLVM.
+            # Keep the native code and its symbols for R's compiled-code check.
+            objcopy="$(rustc --print target-libdir)/../bin/rust-objcopy"
+            if test -x "$objcopy"; then
+                "$objcopy" --remove-section=__LLVM,__bitcode \
+                    --remove-section=__LLVM,__cmdline src/librdstore_reader.a
+            fi
+            exports="-Wl,-exported_symbol,_R_init_rdstore" ;;
+        Linux) exports="-Wl,--exclude-libs,librdstore_reader.a" ;;
+        *) exports= ;;
+    esac
+    cppflags="$cppflags -DRDSTORE_RUST"
+    libs="librdstore_reader.a $libs $system_libs $exports"
 fi
 cat > src/Makevars <<END
 PKG_CPPFLAGS = $cppflags

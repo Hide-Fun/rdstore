@@ -70,6 +70,7 @@ void rd_append(Chunker *c, const unsigned char *p, int n, int large, Leaf *match
 void rd_finish(Chunker *c);
 void rd_serialize(SEXP x, void *data, Emit emit, Reuse *reuse, int content);
 SEXP rd_unserialize(void *data, Fetch fetch);
+SEXP rust_read(SEXP path, SEXP ids, SEXP threads);
 SEXP publish_file(SEXP parent, SEXP name, SEXP bytes);
 
 #if defined(RDSTORE_NATIVE) || defined(__APPLE__)

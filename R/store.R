@@ -158,8 +158,17 @@ rd_read <- function(store, id, view = NULL) {
     }
     stopifnot(length(ids) > 0L, all(grepl("^[0-9a-f]{64}$", ids)))
     threads <- codec_threads()
+    reader <- getOption("rdstore.reader", "auto")
+    if (!is.character(reader) || length(reader) != 1L ||
+        !reader %in% c("auto", "c", "rust")) {
+        stop("rdstore.reader must be 'auto', 'c' or 'rust'")
+    }
+    if (reader != "auto" && !threads) {
+        stop("An explicit native reader requires a native build and rdstore.threads > 0")
+    }
     if (threads > 0L) {
         blocks <- path.expand(file.path(store, "blocks"))
+        if (reader == "rust") return(.Call(rust_read, blocks, ids, threads))
         return(.Call(stream_read, blocks, ids, threads))
     }
     i <- 0L

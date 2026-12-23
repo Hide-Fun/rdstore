@@ -80,19 +80,29 @@ check_rds <- function(path, id, x, modes, inspect = identity) {
       if (!identical(bytes, snapshot_bytes(path, ids))) {
         stop("saveRDS stream mismatch for ", label)
       }
-      actual <- list(inspect(rd_read(path, key, view)))
-      if (!identical(
-        actual, expected, num.eq = FALSE, single.NA = FALSE,
-        attrib.as.set = FALSE, ignore.bytecode = FALSE
-      )) {
-        stop("readRDS mismatch for ", label)
+      readers <- "auto"
+      if (.Call(getFromNamespace("rust_available", "rdstore"))) {
+        readers <- c(readers, "rust")
+      }
+      for (reader in readers) {
+        threads <- modes[[mode]]
+        # Include snapshots written by the R codec in the Rust checks.
+        if (reader == "rust" && threads == 0L) threads <- 4L
+        options(rdstore.reader = reader, rdstore.threads = threads)
+        actual <- list(inspect(rd_read(path, key, view)))
+        if (!identical(
+          actual, expected, num.eq = FALSE, single.NA = FALSE,
+          attrib.as.set = FALSE, ignore.bytecode = FALSE
+        )) {
+          stop("readRDS mismatch for ", label, " with reader ", reader)
+        }
       }
     }
   }
 }
 
 test_rds <- function() {
-  old <- options(rdstore.threads = 4L, rdstore.reuse = FALSE)
+  old <- options(rdstore.threads = 4L, rdstore.reuse = FALSE, rdstore.reader = "auto")
   path <- tempfile()
   on.exit({
     options(old)

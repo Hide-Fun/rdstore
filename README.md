@@ -44,6 +44,42 @@ their compression contexts and buffers. The calling thread handles all R
 objects, view functions, serialization and index ordering. Consider one
 worker when running many R processes concurrently.
 
+### Experimental Rust reader
+
+The C reader remains the default on native builds. To include the Rust
+reader, install from source on a POSIX system with the native dependencies
+above and `rustc` 1.77 or later on `PATH`. The build uses the Rust standard
+library directly and downloads no crates.
+
+```sh
+R CMD INSTALL --configure-args=--enable-rust .
+```
+
+```r
+options(rdstore.reader = "rust", rdstore.threads = 4L)
+restored <- rd_read(store, "first")
+beta <- rd_read(store, "first", "beta")
+options(rdstore.reader = "auto")
+```
+
+`"auto"` uses C when available and R otherwise, including when
+`rdstore.threads = 0L`. Explicit `"c"` and `"rust"` selections require
+the corresponding native reader and a positive worker count. An
+unavailable selection raises an error. This option affects only
+`rd_read()`. Both readers use the same v1 snapshots and named views.
+
+Rust handles read-ahead, file reads, decoding and verification. Its workers
+own their buffers and share the same Zstandard and BLAKE3 implementations
+as C. The R C API stays on the calling thread. The adapter runs R's
+unserializer outside Rust frames and joins workers on normal return,
+errors and interrupts. No decoded data is cached between calls.
+
+**Known check warning.** On macOS with R 4.6.0 and rustc 1.93.0,
+`R CMD check --no-manual` reports a compiled-code warning for a reference
+to `abort` in the Rust runtime linked into `librdstore_reader.a`.
+The adapter handles unwinding panics and reports worker failures to R.
+It cannot recover from a runtime abort. The default build omits Rust.
+
 ## Block boundaries after insertions and deletions
 
 New stores use **content-defined chunking** by default. After a string
@@ -287,6 +323,54 @@ Garbage collection and power-loss recovery are not implemented. Every save
 scans the entire object. Insertions and widespread changes can limit reuse.
 
 ## Example timings
+
+### C and Rust reads
+
+Run `Rscript --vanilla inst/compare-readers.R 4` after installing with
+`--enable-rust`. The argument sets the same worker limit for both readers.
+Each input is saved once to a new content-defined store. The script warms
+each reader twice, alternates their order in each pair and verifies each
+restored object outside the timer. Timings cover the entire `rd_read()`
+call, including the index, block checks and object restoration. Both
+readers use the calling thread for fewer than four blocks.
+
+Apple Silicon, macOS, R 4.6.0, rustc 1.93.0, Zstandard 1.5.7, four workers,
+warm file cache. Cells show **C → Rust median milliseconds (C / Rust)**.
+A ratio above 1 favors Rust. Ratios use unrounded times. Sizes count the
+uncompressed serialized payload, including an eight-byte header for each
+eight-byte string ID. Numeric inputs are normal random doubles or integers
+sampled uniformly from 1 to 10,000.
+
+| Payload | Pairs | Doubles | Integers | String IDs |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB | 80 | 0.101 → 0.101 (1.000×) | — | — |
+| 4 KiB | 80 | 0.111 → 0.111 (0.997×) | — | — |
+| 8 KiB | 80 | 0.119 → 0.120 (0.990×) | — | — |
+| 16 KiB | 80 | 0.140 → 0.142 (0.989×) | 0.142 → 0.143 (0.994×) | 0.170 → 0.171 (0.997×) |
+| 24 KiB | 80 | 0.156 → 0.158 (0.988×) | — | — |
+| 32 KiB | 80 | 0.190 → 0.184 (1.032×) | 0.202 → 0.201 (1.005×) | 0.258 → 0.259 (0.996×) |
+| 40 KiB | 80 | 0.202 → 0.200 (1.010×) | — | — |
+| 48 KiB | 80 | 0.216 → 0.216 (0.998×) | — | — |
+| 56 KiB | 80 | 0.238 → 0.238 (1.002×) | — | — |
+| 64 KiB | 80 | 0.272 → 0.272 (1.001×) | 0.304 → 0.303 (1.005×) | 0.419 → 0.420 (0.999×) |
+| 80 KiB | 80 | 0.305 → 0.303 (1.006×) | — | — |
+| 96 KiB | 80 | 0.330 → 0.328 (1.009×) | — | — |
+| 112 KiB | 80 | 0.360 → 0.360 (1.000×) | — | — |
+| 128 KiB | 80 | 0.409 → 0.412 (0.994×) | 0.386 → 0.401 (0.963×) | 0.653 → 0.679 (0.960×) |
+| 192 KiB | 80 | 0.551 → 0.552 (0.997×) | — | — |
+| 256 KiB | 80 | 0.700 → 0.702 (0.998×) | 0.518 → 0.538 (0.964×) | 1.173 → 1.190 (0.986×) |
+| 512 KiB | 40 | 1.407 → 1.411 (0.997×) | — | — |
+| 1 MiB | 40 | 2.635 → 2.634 (1.000×) | 1.647 → 1.674 (0.984×) | 4.329 → 4.353 (0.995×) |
+| 2 MiB | 24 | 3.032 → 3.128 (0.969×) | — | — |
+| 4 MiB | 24 | 4.244 → 4.284 (0.991×) | 4.281 → 4.055 (1.056×) | 19.827 → 19.876 (0.998×) |
+| 16 MiB | 14 | 12.448 → 12.503 (0.996×) | 15.669 → 15.059 (1.041×) | 71.789 → 72.616 (0.989×) |
+| 64 MiB | 10 | 44.747 → 44.896 (0.997×) | — | — |
+
+Two more inputs used 80 pairs each. One integer took 0.100 → 0.100 ms
+(0.996×), and `mtcars` took 0.118 → 0.118 ms (0.996×). Across 2,548
+pairs, all reads matched their inputs. In 33 of 40 cases the median Rust
+time was within 2% of C. Rust shortened 4 and 16 MiB integer reads by
+5.3% and 3.9% respectively. These results depend on the data and machine.
 
 ### Small objects
 

@@ -3,3 +3,4 @@
 /src/Makevars
 /src/*.o
 /src/*.so
+/src/librdstore_reader.a

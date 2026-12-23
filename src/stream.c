@@ -552,10 +552,20 @@ static SEXP native_available(void) {
 #endif
 }
 
+static SEXP rust_available(void) {
+#ifdef RDSTORE_RUST
+    return Rf_ScalarLogical(TRUE);
+#else
+    return Rf_ScalarLogical(FALSE);
+#endif
+}
+
 static const R_CallMethodDef calls[] = {
     {"publish_file", (DL_FUNC)&publish_file, 3},
     {"stream_write", (DL_FUNC)&stream_write, 5},
     {"stream_read", (DL_FUNC)&stream_read, 3},
+    {"rust_read", (DL_FUNC)&rust_read, 3},
+    {"rust_available", (DL_FUNC)&rust_available, 0},
     {"native_available", (DL_FUNC)&native_available, 0},
     {NULL, NULL, 0}
 };
