@@ -93,7 +93,7 @@ if test "$rust" != no; then
     esac
     cppflags="$cppflags -DRDSTORE_RUST"
     libs="librdstore_backend.a $libs $system_libs $exports"
-    echo "rdstore: default reader is Rust, default writer is C"
+    echo "rdstore: default reader is Rust, default writer is Rust"
 elif test -n "$libs"; then
     echo "rdstore: default reader is C, default writer is C"
 else

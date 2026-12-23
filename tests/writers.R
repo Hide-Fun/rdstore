@@ -13,7 +13,9 @@ test_writers <- function() {
   backend <- getFromNamespace("writer_backend", "rdstore")
   native <- .Call(getFromNamespace("native_available", "rdstore"))
   has_rust <- .Call(getFromNamespace("rust_available", "rdstore"))
-  stopifnot(identical(backend(), if (native) "c" else "r"))
+  expected <- if (has_rust) "rust" else if (native) "c" else "r"
+  stopifnot(identical(backend(), expected))
+
   # Reject invalid or unavailable writers before evaluating views or creating files.
   reject_writer <- function(writer, threads) {
     options(rdstore.writer = writer, rdstore.threads = threads)
@@ -28,8 +30,28 @@ test_writers <- function() {
   for (writer in c("c", "rust")) reject_writer(writer, 0L)
   if (!native) reject_writer("c", 4L)
   if (!has_rust) reject_writer("rust", 4L)
+  # The default and explicit auto select the same writer even with a
+  # different reader, and share blocks across worker counts and views.
+  options(rdstore.writer = NULL, rdstore.threads = 4L)
+  views <- list(rows = nrow)
+  first <- rd_save(mtcars, root, "default", views)
+  options(rdstore.writer = "auto", rdstore.threads = 1L)
+  if (native) options(rdstore.reader = "c")
+  stopifnot(
+    identical(backend(), expected), first$new_blocks > 0,
+    rd_save(mtcars, root, "auto", views)$new_blocks == 0,
+    identical(rd_read(root, "auto"), mtcars),
+    identical(rd_read(root, "auto", "rows"), nrow(mtcars))
+  )
+  if (native) {
+    options(rdstore.writer = "c", rdstore.reader = "auto")
+    stopifnot(
+      identical(backend(), "c"),
+      rd_save(mtcars, root, "explicit", views)$new_blocks == 0
+    )
+  }
   options(rdstore.writer = "auto", rdstore.threads = 0L)
-  stopifnot(identical(backend(), "r"))
+  stopifnot(identical(backend(), "r"), identical(rd_read(root, "default"), mtcars))
   rd_save(NULL, root, "callback")
   if (!has_rust) return(invisible(NULL))
 

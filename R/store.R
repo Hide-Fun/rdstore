@@ -11,6 +11,11 @@ codec_threads <- function() {
   as.integer(n)
 }
 
+automatic_backend <- function(threads) {
+  if (threads == 0L) return("r")
+  if (.Call(rust_available)) "rust" else "c"
+}
+
 index_path <- function(store, id) {
   if (!is.character(store) || length(store) != 1L || is.na(store) || !nzchar(store)) {
     stop("Invalid store path")
@@ -76,9 +81,7 @@ writer_backend <- function(threads = codec_threads()) {
       !writer %in% c("auto", "c", "rust")) {
     stop("rdstore.writer must be 'auto', 'c' or 'rust'")
   }
-  if (writer == "auto") {
-    return(if (threads == 0L) "r" else "c")
-  }
+  if (writer == "auto") return(automatic_backend(threads))
   if (threads == 0L) {
     stop("An explicit native writer requires a native build and rdstore.threads > 0")
   }
@@ -175,10 +178,7 @@ reader_backend <- function(threads = codec_threads()) {
       !reader %in% c("auto", "c", "rust")) {
     stop("rdstore.reader must be 'auto', 'c' or 'rust'")
   }
-  if (reader == "auto") {
-    if (threads == 0L) return("r")
-    return(if (.Call(rust_available)) "rust" else "c")
-  }
+  if (reader == "auto") return(automatic_backend(threads))
   if (threads == 0L) {
     stop("An explicit native reader requires a native build and rdstore.threads > 0")
   }

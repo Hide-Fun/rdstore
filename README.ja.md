@@ -34,7 +34,7 @@ POSIX環境で `pkg-config` が `libzstd` 1.4以降を検出し、コンパイ�
 
 ### 読み込み・保存バックエンドの選択
 
-上記のネイティブ版の要件を満たし、`rustc` 1.77以降を `PATH` から呼び出せる環境では、`R CMD INSTALL .` で読み込み・保存のRust版を自動ビルドします。Rust標準ライブラリを使い、外部クレートはダウンロードしません。
+**読み込み・保存ともにRust版が既定です。** 上記のネイティブ版の要件を満たし、`rustc` 1.77以降を `PATH` から呼び出せる環境では、`R CMD INSTALL .` でRust版を自動ビルドします。Rust標準ライブラリを使い、外部クレートはダウンロードしません。
 
 Rustコンパイラがない場合、バージョンや対象アーキテクチャが合わない場合、コンパイルに失敗した場合はC版を使います。ネイティブ版の要件を満たさない場合はR版を使います。どの方式が既定になったかはインストールログで確認できます。
 
@@ -51,7 +51,7 @@ restored <- rd_read(store, "first")
 options(rdstore.reader = "auto")
 beta <- rd_read(store, "first", "beta")
 
-options(rdstore.writer = "rust")  # ビューを含めてRust版で保存
+options(rdstore.writer = "rust")  # ビューを含む保存にRust版を必須とする
 rd_save(fit, store, "second", views)
 options(rdstore.writer = "auto")
 ```
@@ -61,7 +61,7 @@ options(rdstore.writer = "auto")
 | オプション | 自動選択の優先順 | 明示指定 |
 | --- | --- | --- |
 | `rdstore.reader`（`rd_read()`） | **Rust版** → C版 → R版 | `"rust"`、`"c"` |
-| `rdstore.writer`（`rd_save()`） | **C版** → R版 | `"rust"`、`"c"` |
+| `rdstore.writer`（`rd_save()`） | **Rust版** → C版 → R版 | `"rust"`、`"c"` |
 
 自動選択で `rdstore.threads = 0L` の場合はR版を使います。明示指定には該当するバックエンドと1以上のワーカー数が必要です。処理中にエラーが起きた場合はそのまま報告します。セッション内キャッシュを有効にしたまま、保存のたびにC版とRust版を切り替えられます。
 

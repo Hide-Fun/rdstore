@@ -45,29 +45,26 @@ or 2 through 8 to limit the number of background workers per operation
 accesses R objects. Workers may complete out of order, but stored blocks
 are indexed in serialization order. Each read verifies blocks before use.
 
-The default \code{options(rdstore.reader = "auto")} prefers Rust,
-then C, then R. Setting \code{rdstore.threads = 0L} selects R in
-automatic mode. On POSIX systems with the native dependencies, a
-normal installation builds the Rust reader and writer if rustc 1.77 or later is
-available on \env{PATH} and can compile it. Use
+The options \code{rdstore.reader} for \code{rd_read()} and
+\code{rdstore.writer} for \code{rd_save()} apply independently to the
+full object and its views. Both default to \code{"auto"}, which selects
+the first available backend in order of preference (Rust, C, R).
+Setting \code{rdstore.threads = 0L} selects R in automatic mode.
+On POSIX systems with the native dependencies, a normal installation
+builds the Rust reader and writer if rustc 1.77 or later is available
+on \env{PATH} and can compile them. Use
 \code{R CMD INSTALL --configure-args=--enable-rust .} to require Rust
 or \code{R CMD INSTALL --configure-args=--disable-rust .} to omit it.
-Set \code{options(rdstore.reader = "rust")} or
-\code{options(rdstore.reader = "c")} to require a specific reader.
-Both explicit settings require a positive worker count and raise an
-error if the selected reader is unavailable. Read errors propagate
-without retrying another reader. This setting applies only to
-\code{rd_read()}, including named views. Rust-enabled builds can report a
+Rust-enabled builds can report a
 compiled-code warning for the Rust runtime's reference to \code{abort}.
 
-The independent \code{options(rdstore.writer = "auto")} setting for
-\code{rd_save()} uses C when native processing is enabled and R otherwise.
-Set \code{options(rdstore.writer = "rust")} to use the Rust writer or
-\code{options(rdstore.writer = "c")} to require C. An explicit choice
-requires the corresponding native writer and a positive worker count.
-An unavailable choice fails before evaluating views or creating the store.
-Write errors propagate without retrying another writer. Both native writers
-share the same block boundaries, index format and session cache.
+Set either option to \code{"rust"} or \code{"c"} to require that backend,
+for example \code{options(rdstore.writer = "rust")}. Explicit choices
+require a positive worker count and an available native backend.
+An unavailable writer fails before evaluating views or creating the store.
+Read and write errors propagate without retrying another backend.
+Both native writers share the same block boundaries, index format and
+session cache.
 
 With the native backend, set \code{options(rdstore.reuse = TRUE)} before
 the first save to cache array blocks in this session (default off).

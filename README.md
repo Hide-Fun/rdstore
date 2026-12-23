@@ -46,8 +46,9 @@ worker when running many R processes concurrently.
 
 ### Choosing readers and writers
 
-`R CMD INSTALL .` builds the Rust reader and writer on native builds
-with a compatible `rustc` 1.77 or later on `PATH`. It uses the Rust standard
+**Reads and saves both prefer Rust.** On native builds with a compatible
+`rustc` 1.77 or later on `PATH`, `R CMD INSTALL .` automatically builds
+the Rust reader and writer. The package uses the Rust standard
 library directly and downloads no crates. If the compiler is missing,
 too old, targets a different architecture or cannot compile the backend,
 installation keeps C. Without the native dependencies, the package
@@ -65,7 +66,7 @@ restored <- rd_read(store, "first")
 options(rdstore.reader = "auto")
 beta <- rd_read(store, "first", "beta")
 
-options(rdstore.writer = "rust")  # Opt in for saves, including views
+options(rdstore.writer = "rust")  # Require Rust for saves, including views
 rd_save(fit, store, "second", views)
 options(rdstore.writer = "auto")
 ```
@@ -75,7 +76,7 @@ The two options are independent. Both default to `"auto"`.
 | Option | Automatic selection | Explicit selections |
 | --- | --- | --- |
 | `rdstore.reader` for `rd_read()` | **Rust**, then C, then R | `"rust"`, `"c"` |
-| `rdstore.writer` for `rd_save()` | **C**, then R | `"rust"`, `"c"` |
+| `rdstore.writer` for `rd_save()` | **Rust**, then C, then R | `"rust"`, `"c"` |
 
 Setting `rdstore.threads = 0L` selects R in automatic mode. Explicit
 selections require the requested native backend and a positive worker
